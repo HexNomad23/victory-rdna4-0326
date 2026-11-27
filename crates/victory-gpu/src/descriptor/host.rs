@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::{VIEW_TAG, View, view_at};
+use super::{VIEW_RECORD_HEAD_BYTES, VIEW_TAG, View, view_at};
 use crate::host::host;
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
@@ -4851,6 +4851,12 @@ pub(crate) struct Copied<'a> {
     _held: std::sync::MutexGuard<'a, Vec<u8>>,
 }
 
+#[derive(Default)]
+pub(crate) struct ChangeBits {
+    changed: Vec<u64>,
+    same_head: Vec<u64>,
+}
+
 // SAFETY: the bytes are reached through `changes` alone, whose callers take
 // parts apart from one another; the guard stays with the thread that has it.
 unsafe impl Sync for Copied<'_> {}
@@ -4864,7 +4870,7 @@ impl Copied<'_> {
     ///
     /// # Safety
     /// No other call beside this one has any of these slots.
-    pub(crate) unsafe fn changes(&self, first: u32, records: &[u8], out: &mut Vec<u32>) {
+    pub(crate) unsafe fn changes(&self, first: u32, records: &[u8], check_head: bool, out: &mut Vec<(u32, bool)>) {
         let at = first as usize * self.step;
         let end = (at + records.len()).min(self.len);
         if at >= end {
@@ -4872,7 +4878,7 @@ impl Copied<'_> {
         }
         // SAFETY: within the records held; the caller's slots alone.
         let last = unsafe { std::slice::from_raw_parts_mut(self.at.add(at), end - at) };
-        changed_records(last, &records[..end - at], self.step, first, out);
+        changed_records(last, &records[..end - at], self.step, first, check_head, out);
     }
 
     /// As [`Copied::changes`] for the `count` records of title memory at
@@ -4884,20 +4890,36 @@ impl Copied<'_> {
     /// # Safety
     /// As [`Copied::changes`]; `title` is title memory (read by a copy that
     /// fails where a page is not there).
-    pub(crate) unsafe fn changes_in_place(&self, first: u32, title: *const u8, count: usize, bits: &mut Vec<u64>, out: &mut Vec<u32>) -> bool {
+    pub(crate) unsafe fn changes_in_place(
+        &self,
+        first: u32,
+        title: *const u8,
+        count: usize,
+        check_head: bool,
+        bits: &mut ChangeBits,
+        out: &mut Vec<(u32, bool)>,
+    ) -> bool {
         let at = first as usize * self.step;
         let count = count.min(self.len.saturating_sub(at) / 32);
         if self.step != 32 || count == 0 {
             return true;
         }
-        bits.clear();
-        bits.resize(count.div_ceil(64), 0);
+        let words = count.div_ceil(64);
+        bits.changed.clear();
+        bits.changed.resize(words, 0);
+        let same_head = check_head.then(|| {
+            bits.same_head.clear();
+            bits.same_head.resize(words, 0);
+            bits.same_head.as_mut_slice()
+        });
         // SAFETY: within the records held; the caller's slots alone.
-        let whole = unsafe { crate::safecopy::changed(title, self.at.add(at), count, bits) };
-        for (n, &word) in bits.iter().enumerate() {
+        let whole = unsafe { crate::safecopy::changed(title, self.at.add(at), count, &mut bits.changed, same_head) };
+        for (n, &word) in bits.changed.iter().enumerate() {
             let mut word = word;
             while word != 0 {
-                out.push(first + (n * 64) as u32 + word.trailing_zeros());
+                let bit = word.trailing_zeros();
+                let same_head = check_head && (bits.same_head[n] >> bit) & 1 != 0;
+                out.push((first + (n * 64) as u32 + bit, same_head));
                 word &= word - 1;
             }
         }
@@ -4922,7 +4944,7 @@ impl Copied<'_> {
 /// between `last` and `records` (of one length) go into `out` and `last`.
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
-fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, check_head: bool, out: &mut Vec<(u32, bool)>) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -4931,8 +4953,10 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
         }
         for (n, (old, new)) in old.chunks_exact_mut(step).zip(new.chunks_exact(step)).enumerate() {
             if old != new {
+                let head = VIEW_RECORD_HEAD_BYTES.min(step);
+                let same_head = check_head && old[..head] == new[..head];
                 old.copy_from_slice(new);
-                out.push(first + (b * AT_A_TIME + n) as u32);
+                out.push((first + (b * AT_A_TIME + n) as u32, same_head));
             }
         }
     }
@@ -4940,7 +4964,7 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
 
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{VIEW_RECORD_HEAD_BYTES, changed_records};
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
@@ -4955,16 +4979,17 @@ mod changed_records_tests {
             let mut differ = Vec::new();
             for slot in 0..count {
                 if random() % 9 == 0 {
-                    now[slot * step + random() % step] ^= 1 + (random() % 255) as u8;
-                    differ.push(1000 + slot as u32);
+                    let byte = random() % step;
+                    now[slot * step + byte] ^= 1 + (random() % 255) as u8;
+                    differ.push((1000 + slot as u32, byte >= VIEW_RECORD_HEAD_BYTES));
                 }
             }
             let mut out = Vec::new();
-            changed_records(&mut last, &now, step, 1000, &mut out);
+            changed_records(&mut last, &now, step, 1000, true, &mut out);
             assert_eq!(out, differ);
             assert_eq!(last, now);
             out.clear();
-            changed_records(&mut last, &now, step, 1000, &mut out);
+            changed_records(&mut last, &now, step, 1000, true, &mut out);
             assert!(out.is_empty());
         }
     }

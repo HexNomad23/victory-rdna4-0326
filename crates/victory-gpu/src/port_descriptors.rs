@@ -407,7 +407,7 @@ fn should_warn_missed(n: u64) -> bool {
 
 /// The fallback found slot `index` (at `handle`) with a new record: a view
 /// record that no mark told of is counted and said.
-pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
+pub(crate) fn missed(index: u32, handle: u64, view: bool, same_head: bool, tabled: bool) {
     if !view {
         CHECKED[2].fetch_add(1, Relaxed);
         return;
@@ -417,6 +417,10 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     if marked(a, index) {
         // Told, not taken yet.
         CHECKED[3].fetch_add(1, Relaxed);
+        return;
+    }
+    if same_head {
+        SAME_HEAD.fetch_add(1, Relaxed);
         return;
     }
     CHECKED[1].fetch_add(1, Relaxed);
@@ -531,6 +535,8 @@ static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) static CHECKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: view records the fallback found that no mark told of.
 static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
+/// Unmarked view records whose bytes changed outside the header, since the last line.
+static SAME_HEAD: AtomicU64 = AtomicU64::new(0);
 /// Since the start: the missed records by the place that last faulted on their block.
 static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Since the start: slots taken, of them marked by our calls; pages checked.
@@ -544,6 +550,7 @@ pub(crate) fn line(frames: f64) {
     let [taken, takings, ns] = [0, 1, 2].map(|i| TAKEN[i].swap(0, Relaxed));
     let ours = MARKED_BY_US.swap(0, Relaxed);
     let [pages, missed, other, pending, check_ns, tabled] = [0, 1, 2, 3, 4, 5].map(|i| CHECKED[i].swap(0, Relaxed));
+    let same_head = SAME_HEAD.swap(0, Relaxed);
     let copies = [0, 1].map(|i| COPIES[i].swap(0, Relaxed));
     ALL[0].fetch_add(taken, Relaxed);
     ALL[1].fetch_add(ours, Relaxed);
@@ -560,7 +567,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
-         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
+         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.2} unmarked views with only non-header bytes changed, {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
@@ -572,6 +579,7 @@ pub(crate) fn line(frames: f64) {
         pages as f64 / frames,
         missed as f64 / frames,
         tabled as f64 / frames,
+        same_head as f64 / frames,
         other as f64 / frames,
         pending as f64 / frames,
         check_ns as f64 / 1e6 / frames,
@@ -703,27 +711,31 @@ mod tests {
 
         // Slot 5 is marked: pending (CHECKED[3]) increments, tabled (CHECKED[5]) and missed (CHECKED[1], MISSED_ALL) do not.
         mark(start + 5 * 32);
-        missed(5, start + 5 * 32, true, true);
+        missed(5, start + 5 * 32, true, false, true);
         assert_eq!(CHECKED[3].load(Relaxed), 1);
         assert_eq!(CHECKED[1].load(Relaxed), 0);
         assert_eq!(CHECKED[5].load(Relaxed), 0);
         assert_eq!(MISSED_ALL.load(Relaxed), 0);
 
         // Unmarked tabled view record increments both missed and tabled, plus MISSED_ALL.
-        missed(6, start + 6 * 32, true, true);
+        missed(6, start + 6 * 32, true, false, true);
         assert_eq!(CHECKED[1].load(Relaxed), 1);
         assert_eq!(CHECKED[5].load(Relaxed), 1);
         assert_eq!(MISSED_ALL.load(Relaxed), 1);
 
         // Even after line() resets CHECKED[1], the global warn sequence continues past 20 without resetting.
         for i in 7..28 {
-            missed(i, start + u64::from(i) * 32, true, false);
+            missed(i, start + u64::from(i) * 32, true, false, false);
         }
         CHECKED[1].store(0, Relaxed);
         let n_before = MISSED_ALL.load(Relaxed);
         assert_eq!(n_before, 22);
         assert!(!should_warn_missed(n_before));
-        missed(28, start + 28 * 32, true, false);
+        SAME_HEAD.store(0, Relaxed);
+        missed(29, start + 29 * 32, true, true, true);
+        assert_eq!(SAME_HEAD.load(Relaxed), 1);
+        assert_eq!(MISSED_ALL.load(Relaxed), n_before);
+        missed(28, start + 28 * 32, true, false, false);
         assert_eq!(CHECKED[1].load(Relaxed), 1);
         assert_eq!(MISSED_ALL.load(Relaxed), 23);
         assert!(should_warn_missed(32));
