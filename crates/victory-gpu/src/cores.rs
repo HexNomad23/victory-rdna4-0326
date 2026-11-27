@@ -194,6 +194,7 @@ pub(crate) fn settle() {
         SetProcessDefaultCpuSets(GetCurrentProcess(), at, others.len() as u32);
     }
     let helpers: Vec<u32> = match &one {
+        Some((own, other)) if fast.is_empty() => other.clone(),
         Some((own, _)) => fast.iter().copied().filter(|id| !own.contains(id)).collect(),
         None => fast.clone(),
     };
@@ -202,8 +203,10 @@ pub(crate) fn settle() {
             Some((own, _)) if lane => own,
             _ => &helpers,
         };
-        // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        if !sets.is_empty() {
+            // SAFETY: a handle kept open, and the system's own set ids.
+            unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        }
     }
     tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (VICTORY_LANE_CORE)");
     tracing::info!(
@@ -260,9 +263,20 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for unless VICTORY_LANE_CORE
+    // dedicates one physical core to the submitting thread.
+    if fast.is_empty() && !lane_core() {
         return;
+    }
+    if what == "victory-submit" && lane_core() {
+        // SAFETY: raises only this submitting thread's priority slightly (+1)
+        // so background workers do not preempt it.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                1, // THREAD_PRIORITY_ABOVE_NORMAL
+            );
+        }
     }
     // SAFETY: our own thread; the handle stays open.
     let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
