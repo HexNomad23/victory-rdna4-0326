@@ -5232,7 +5232,7 @@ mod tests {
 
 #[cfg(test)]
 mod record_hash_tests {
-    use super::{Few, RecordHash};
+    use super::{BAKE_CONSTANT_INDICES, BAKE_RECORD_INDICES, Few, RecordHash, bake_named};
 
     #[test]
     fn a_few_things_are_kept_in_order_however_many() {
