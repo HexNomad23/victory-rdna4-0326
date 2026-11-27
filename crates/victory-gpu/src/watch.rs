@@ -173,20 +173,31 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
-        match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
-                let s = self.read(shard_of(from));
-                s.written.range(from..to).all(|(&p, &w)| each(p, w))
-            }),
-            None => {
-                let mut all: Vec<(usize, u64)> = Vec::new();
-                for shard in 0..SHARDS {
-                    all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
-                }
-                all.sort_unstable();
-                all.into_iter().all(|(p, w)| each(p, w))
-            }
+        if first >= last {
+            return true;
         }
+        if first + 1 == last {
+            let s = self.read(shard_of(first));
+            return s.written.get(&first).is_none_or(|&w| each(first, w));
+        }
+        let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+        if b - a < 4 * SHARDS {
+            for piece in a..=b {
+                let from = first.max(piece << SHARD_SHIFT);
+                let to = last.min((piece + 1) << SHARD_SHIFT);
+                let s = self.read(shard_of(from));
+                if !s.written.range(from..to).all(|(&p, &w)| each(p, w)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let mut all: Vec<(usize, u64)> = Vec::new();
+        for shard in 0..SHARDS {
+            all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
+        }
+        all.sort_unstable();
+        all.into_iter().all(|(p, w)| each(p, w))
     }
 
     /// The notes of pages `[first, last)` in page order. A part at a time.
@@ -231,6 +242,7 @@ impl Notes {
 /// The pieces of pages `[first, last)` in page order, each in one part;
 /// `None` for a range of more pieces than is worth walking (then each part
 /// is looked at once).
+#[cfg(test)]
 fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
     if first >= last {
         return Some(Vec::new());
@@ -270,22 +282,30 @@ impl Held<'_> {
 
     /// The notes of pages `[first, last)` in page order; their parts held.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
-        match pieces(first, last) {
-            Some(pieces) => pieces
-                .into_iter()
-                .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
-                .collect(),
-            None => {
-                let all = if self.write.is_empty() {
-                    self.read.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
-                } else {
-                    self.write.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
-                };
-                let mut all = all;
-                all.sort_unstable();
-                all
-            }
+        if first >= last {
+            return Vec::new();
         }
+        if first + 1 == last {
+            return self.shard(first).written.get(&first).map(|&w| vec![(first, w)]).unwrap_or_default();
+        }
+        let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+        if b - a < 4 * SHARDS {
+            let mut out = Vec::new();
+            for piece in a..=b {
+                let from = first.max(piece << SHARD_SHIFT);
+                let to = last.min((piece + 1) << SHARD_SHIFT);
+                out.extend(self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)));
+            }
+            return out;
+        }
+        let all = if self.write.is_empty() {
+            self.read.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+        } else {
+            self.write.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+        };
+        let mut all = all;
+        all.sort_unstable();
+        all
     }
 }
 
@@ -761,8 +781,18 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     ask_ahead_held(ranges, false);
 }
 
+/// Whether [`ask_once`]'s standing asking is currently active.
+pub(crate) fn is_kept() -> bool {
+    journal().kept
+}
+
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`. Check before allocating and sorting ranges.
+    if !held && journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -774,8 +804,6 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
     if journal().kept {
         return;
     }
@@ -1368,6 +1396,12 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// by their bits. `false` if something would have to be asked.
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
+    if ranged == 0 && taken.iter().any(|&at| at == 0) {
+        return false;
+    }
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
     #[cfg(feature = "diagnostics")]
@@ -1378,11 +1412,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if !known && !j.ahead.holds(first, last) {
         return false;
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {

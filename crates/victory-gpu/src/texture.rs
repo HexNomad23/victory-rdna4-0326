@@ -673,11 +673,70 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed: hardware
+/// AES-NI four-lane round mixing on x86_64 when available, falling back to
+/// four lanes of folded multiplications over 64 bytes at a time. (Not a
+/// cryptographic one; nobody makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_AES.get_or_init(|| std::arch::is_x86_feature_detected!("aes")) {
+            // SAFETY: CPU support for AES-NI was verified above.
+            return unsafe { digest_aes(bytes) };
+        }
+    }
+    digest_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+unsafe fn digest_aes(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+    let len = bytes.len() as u64;
+    let mut l0 = _mm_set_epi64x(0xa076_1d64_78bd_642f_u64 as i64, (0xe703_7ed1_a0b4_28db_u64 ^ len) as i64);
+    let mut l1 = _mm_set_epi64x(0x8ebc_6af0_9c88_c6e3_u64 as i64, 0x5899_65cc_7537_4cc3_u64 as i64);
+    let mut l2 = _mm_set_epi64x(0x1d8e_4e27_c47d_124f_u64 as i64, 0xeb44_acca_b455_d165_u64 as i64);
+    let mut l3 = _mm_set_epi64x(0x9e37_79b9_7f4a_7c15_u64 as i64, (0xc2b2_ae3d_27d4_eb4f_u64 ^ len.rotate_left(29)) as i64);
+    let mut ptr = bytes.as_ptr();
+    let mut rem = bytes.len();
+    while rem >= 64 {
+        // SAFETY: `rem >= 64` guarantees 64 readable bytes at `ptr`.
+        unsafe {
+            let v0 = _mm_loadu_si128(ptr.cast());
+            let v1 = _mm_loadu_si128(ptr.add(16).cast());
+            let v2 = _mm_loadu_si128(ptr.add(32).cast());
+            let v3 = _mm_loadu_si128(ptr.add(48).cast());
+            l0 = _mm_aesenc_si128(l0, v0);
+            l1 = _mm_aesenc_si128(l1, v1);
+            l2 = _mm_aesenc_si128(l2, v2);
+            l3 = _mm_aesenc_si128(l3, v3);
+            ptr = ptr.add(64);
+        }
+        rem -= 64;
+    }
+    if rem > 0 {
+        let mut last = [0u8; 64];
+        // SAFETY: `rem < 64` and `ptr` has `rem` readable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, last.as_mut_ptr(), rem);
+            let p = last.as_ptr();
+            l0 = _mm_aesenc_si128(l0, _mm_loadu_si128(p.cast()));
+            l1 = _mm_aesenc_si128(l1, _mm_loadu_si128(p.add(16).cast()));
+            l2 = _mm_aesenc_si128(l2, _mm_loadu_si128(p.add(32).cast()));
+            l3 = _mm_aesenc_si128(l3, _mm_loadu_si128(p.add(48).cast()));
+        }
+    }
+    let k_mix = _mm_set_epi64x((0x517c_c1b7_2722_0a95_u64 ^ len) as i64, (0x94d0_49bb_1331_11eb_u64 ^ len.rotate_left(17)) as i64);
+    let a = _mm_aesenc_si128(l0, l1);
+    let b = _mm_aesenc_si128(l2, l3);
+    let c = _mm_aesenc_si128(a, b);
+    let out = _mm_aesenc_si128(_mm_aesenc_si128(c, k_mix), _mm_xor_si128(l0, l2));
+    // SAFETY: `__m128i` and `u128` are both 16-byte plain bit patterns.
+    Digest(unsafe { std::mem::transmute::<__m128i, u128>(out) })
+}
+
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,

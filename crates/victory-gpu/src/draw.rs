@@ -3808,6 +3808,9 @@ impl State {
     /// signed buffer view: it is made afresh with that view's unsigned
     /// twin (`descriptor::host::half_view`).
     fn halves_shown(&self, plan: &TablePlan, slot: u8, compute: bool) -> bool {
+        if plan.half.is_empty() {
+            return false;
+        }
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return false;
         };
@@ -3894,7 +3897,7 @@ impl State {
         // in root parameter `slot`, if the shader moves halves there and
         // the title's view is a 16-bit float or signed buffer view.
         let halved = |state: &Self, slot: u8, at: u32| -> Option<View> {
-            if !plan.half.contains(&(slot, at)) {
+            if plan.half.is_empty() || !plan.half.contains(&(slot, at)) {
                 return None;
             }
             let Some(&Root::Table(table)) = state.roots_ref(compute).get(usize::from(slot)) else {
@@ -3943,9 +3946,13 @@ impl State {
                 .collect();
             // The half places: the table reaches them and they are made
             // readable like the slots picked by index.
-            selected.extend(plan.half.iter().filter(|h| h.0 == slot).map(|h| h.1 / 8));
-            selected.sort_unstable();
-            selected.dedup();
+            if !plan.half.is_empty() {
+                selected.extend(plan.half.iter().filter(|h| h.0 == slot).map(|h| h.1 / 8));
+            }
+            if selected.len() > 1 {
+                selected.sort_unstable();
+                selected.dedup();
+            }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -3963,7 +3970,7 @@ impl State {
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                     // (Another table than the same slots made for a shader
                     // that reads them in the title's formats.)
-                    if plan.half.contains(&(slot, k * 8)) {
+                    if !plan.half.is_empty() && plan.half.contains(&(slot, k * 8)) {
                         h.add([u32::MAX, k, 0x4861_6c66]);
                     }
                 }

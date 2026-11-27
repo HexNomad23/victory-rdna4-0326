@@ -531,6 +531,7 @@ pub(crate) fn sync_heaps() {
                     records
                 };
                 let at = std::time::Instant::now();
+                let views = (!samplers && !changed.is_empty() && host.copied_waits()).then(views_read);
                 for &(index, same_head) in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -550,11 +551,16 @@ pub(crate) fn sync_heaps() {
                             out.tabled += 1;
                             continue;
                         }
-                        // Buffer views and placed textures get no host
-                        // slot from this anyway, they wait for a draw
-                        // or a pass: noted some frames on, unless a
-                        // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        // Buffer views (including resource-object buffer views)
+                        // and placed/waiting textures get no host slot from
+                        // mirror(..., false) anyway; they wait for a draw or a
+                        // pass, noted some frames on unless a draw's table
+                        // turns out to hold them.
+                        let kind = word(2) >> KIND_SHIFT;
+                        if host.copied_waits()
+                            && (matches!(kind, CONSTANT | PLACED)
+                                || (kind == 0 && views.as_ref().is_some_and(|v| v.defers_mirror(word(1), word(2)))))
+                        {
                             out.wait.push(index);
                             continue;
                         }
@@ -1227,6 +1233,16 @@ impl Views {
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
         desc[12..].copy_from_slice(&rest[10..]);
         Some(View::Placed(unordered, resource, desc))
+    }
+
+    /// Whether table entry `(i, generation)` is a buffer view or a texture
+    /// without a host copy yet (`HostHeap::mirror(..., false)` leaves both null).
+    #[cfg(windows)]
+    fn defers_mirror(&self, i: u32, generation: u32) -> bool {
+        let Some((view, current)) = self.list.get(i as usize) else {
+            return false;
+        };
+        *current == generation && (view.is_buffer() || view.waiting_texture().is_some())
     }
 
     /// The record words of `view` as a table entry, if it has one.
