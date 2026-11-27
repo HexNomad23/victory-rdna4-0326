@@ -405,8 +405,8 @@ fn should_warn_missed(n: u64) -> bool {
     n < 20 || n.is_power_of_two()
 }
 
-/// The fallback found slot `index` (at `handle`) with a new record: a view
-/// record that no mark told of is counted and said.
+/// Classifies a changed record at slot `index` (at `handle`). An unmarked
+/// view counts as missed only when its header changed.
 pub(crate) fn missed(index: u32, handle: u64, view: bool, same_head: bool, tabled: bool) {
     if !view {
         CHECKED[2].fetch_add(1, Relaxed);
@@ -421,6 +421,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, same_head: bool, table
     }
     if same_head {
         SAME_HEAD.fetch_add(1, Relaxed);
+        SAME_HEAD_ALL.fetch_add(1, Relaxed);
         return;
     }
     CHECKED[1].fetch_add(1, Relaxed);
@@ -528,15 +529,16 @@ fn mark_slot(slot: usize) {
 static MARKED_BY_US: AtomicU64 = AtomicU64::new(0);
 /// Since the last line: slots taken, takings, nanoseconds taking.
 static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// Since the last line, of the fallback: pages looked at whole, view records
-/// no mark told of, other records changed (not views), view records told and
-/// not taken yet; nanoseconds.
-/// and of the view records no mark told of, those of draws' tables.
+/// Since the last line: pages checked, unmarked views whose header changed,
+/// changed non-views, marked views not yet taken, time checking in
+/// nanoseconds, and the subset of header misses read by draws' tables.
 pub(crate) static CHECKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-/// Since the start: view records the fallback found that no mark told of.
+/// Unmarked views whose header changed, since the start.
 static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
 /// Unmarked view records whose bytes changed outside the header, since the last line.
 static SAME_HEAD: AtomicU64 = AtomicU64::new(0);
+/// Unmarked view records whose bytes changed outside the header, since the start.
+static SAME_HEAD_ALL: AtomicU64 = AtomicU64::new(0);
 /// Since the start: the missed records by the place that last faulted on their block.
 static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Since the start: slots taken, of them marked by our calls; pages checked.
@@ -568,7 +570,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
          of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.2} unmarked views with only non-header bytes changed, {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
-         since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
+         since the start: {} slots told ({} by our calls), {} pages looked at, {} unmarked views with only non-header bytes changed, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
         IMAGE[2].load(Relaxed),
@@ -586,6 +588,7 @@ pub(crate) fn line(frames: f64) {
         ALL[0].load(Relaxed),
         ALL[1].load(Relaxed),
         ALL[2].load(Relaxed),
+        SAME_HEAD_ALL.load(Relaxed),
         MISSED_ALL.load(Relaxed),
         if writers.is_empty() { "none".into() } else { writers }
     );
@@ -707,6 +710,8 @@ mod tests {
             c.store(0, Relaxed);
         }
         MISSED_ALL.store(0, Relaxed);
+        SAME_HEAD.store(0, Relaxed);
+        SAME_HEAD_ALL.store(0, Relaxed);
         WRITERS.lock().unwrap().clear();
 
         // Slot 5 is marked: pending (CHECKED[3]) increments, tabled (CHECKED[5]) and missed (CHECKED[1], MISSED_ALL) do not.
@@ -731,9 +736,12 @@ mod tests {
         let n_before = MISSED_ALL.load(Relaxed);
         assert_eq!(n_before, 22);
         assert!(!should_warn_missed(n_before));
-        SAME_HEAD.store(0, Relaxed);
         missed(29, start + 29 * 32, true, true, true);
+        assert_eq!(SAME_HEAD.swap(0, Relaxed), 1);
+        assert_eq!(SAME_HEAD_ALL.load(Relaxed), 1);
+        missed(30, start + 30 * 32, true, true, true);
         assert_eq!(SAME_HEAD.load(Relaxed), 1);
+        assert_eq!(SAME_HEAD_ALL.load(Relaxed), 2);
         assert_eq!(MISSED_ALL.load(Relaxed), n_before);
         missed(28, start + 28 * 32, true, false, false);
         assert_eq!(CHECKED[1].load(Relaxed), 1);

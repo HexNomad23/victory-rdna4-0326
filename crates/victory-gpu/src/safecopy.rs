@@ -530,19 +530,33 @@ mod tests {
         // SAFETY: as above.
         assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits, None) });
         assert!(bits.iter().all(|&b| b == 0));
-        // The second page is not there: records 0 and 200 (on the third) differ.
-        for n in [0usize, 200] {
-            seen[n * 32] ^= 0x22;
+        // The second page is not there. Classify only the first page's
+        // header and tail changes, leaving the third page untouched.
+        for (n, byte) in [(0, 11), (1, 12), (200, 12)] {
+            seen[n * 32 + byte] ^= 0x22;
         }
+        let unread = seen[4096..].to_vec();
         // SAFETY: a page of our allocation.
-        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
-        let mut bits = vec![0u64; records.div_ceil(64)];
+        assert_ne!(
+            unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) },
+            0
+        );
+        bits.fill(0);
+        same_head.fill(0);
         // SAFETY: as above; the page that is not there fails the call.
-        assert!(!unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits, None) });
-        let found: Vec<usize> = (0..records).filter(|n| bits[n / 64] >> (n % 64) & 1 != 0).collect();
-        assert_eq!(found, [0]);
-        assert_eq!(seen[..32], title[..32]);
-        assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
+        assert!(!unsafe {
+            changed(
+                pages.0,
+                seen.as_mut_ptr(),
+                records,
+                &mut bits,
+                Some(&mut same_head),
+            )
+        });
+        assert_eq!(bits, [0b11, 0, 0, 0, 0, 0]);
+        assert_eq!(same_head, [0b10, 0, 0, 0, 0, 0]);
+        assert_eq!(seen[..4096], title[..4096]);
+        assert_eq!(seen[4096..], unread);
     }
 
     /// The dwords that changed are stored, and no byte of any other, at

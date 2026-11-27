@@ -4964,7 +4964,7 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, che
 
 #[cfg(test)]
 mod changed_records_tests {
-    use super::{VIEW_RECORD_HEAD_BYTES, changed_records};
+    use super::{ChangeBits, Copied, VIEW_RECORD_HEAD_BYTES, changed_records};
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
@@ -4991,6 +4991,61 @@ mod changed_records_tests {
             out.clear();
             changed_records(&mut last, &now, step, 1000, true, &mut out);
             assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn in_place_changes_map_header_bits_to_heap_slots() {
+        assert!(crate::safecopy::on());
+        const FIRST: u32 = 9;
+        const COUNT: usize = 130;
+        const STEP: usize = 32;
+        let last = std::sync::Mutex::new(vec![0x44; (FIRST as usize + COUNT) * STEP]);
+        let mut held = last.lock().unwrap();
+        let copied = Copied {
+            at: held.as_mut_ptr(),
+            len: held.len(),
+            step: STEP,
+            _held: held,
+        };
+        let mut title = vec![0x44; COUNT * STEP];
+        for (index, byte) in [(0, 12), (63, 11), (64, 31), (129, 0)] {
+            title[index * STEP + byte] ^= 1;
+        }
+        let mut bits = ChangeBits::default();
+        let mut out = Vec::new();
+        // SAFETY: the title and mirror cover these records and have no other users.
+        unsafe {
+            assert!(copied.changes_in_place(
+                FIRST,
+                title.as_ptr(),
+                COUNT,
+                true,
+                &mut bits,
+                &mut out
+            ));
+            assert_eq!(
+                out,
+                [
+                    (FIRST, true),
+                    (FIRST + 63, false),
+                    (FIRST + 64, true),
+                    (FIRST + 129, false)
+                ]
+            );
+            assert_eq!(copied.seen(FIRST, COUNT), title);
+
+            out.clear();
+            title[64 * STEP + 31] ^= 1;
+            assert!(copied.changes_in_place(
+                FIRST,
+                title.as_ptr(),
+                COUNT,
+                false,
+                &mut bits,
+                &mut out
+            ));
+            assert_eq!(out, [(FIRST + 64, false)]);
         }
     }
 }
