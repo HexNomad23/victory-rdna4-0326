@@ -28,6 +28,17 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+/// Live texture pool block sizes: 16 MiB for standard streaming textures (>128 KiB)
+/// and 8 MiB for tiny persistent/UI/mip-tail textures (<=128 KiB) so one 64 KiB
+/// persistent texture can never pin 63.9 MiB of evicted zone holes.
+const TEXTURE_BLOCK: u64 = 16 << 20;
+const SMALL_TEXTURE_BLOCK: u64 = 8 << 20;
+const SMALL_TEXTURE_MAX: u64 = 128 << 10;
+/// Upload staging pool block sizes: 32 MiB for ephemeral `once` uploads (`ahead`/
+/// bindless) and 8 MiB for long-lived table-sampled textures so persistent UI
+/// textures can never pin ephemeral upload blocks.
+const STAGING_BLOCK: u64 = 32 << 20;
+const STAGING_TABLE_BLOCK: u64 = 8 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -50,17 +61,21 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // spares while the system is short of memory, and idle blocks let go now,
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
-    // `TEXTURES` lives in dedicated VRAM, not host commit, so size its spares
-    // by VRAM headroom and any WDDM shared-RAM spillover. On <= 18 GiB cards
-    // cap empty VRAM spares at 12 blocks (768 MiB, matching `VICTORY_RIPE_BLOCKS`)
-    // instead of 64 blocks (4 GiB) so driving never forces WDDM to spill VRAM
-    // into shared system RAM.
+    let critical = crate::residency::critical_commit();
     let mut limit = spares(memory, crate::host::keep_freed());
     if let Some([budget, _, _, shared_used]) = memory {
         if shared_used >= (9 << 30) {
             limit = SPARE;
         } else if budget >= (1 << 30) && budget <= (18 << 30) {
-            limit = limit.min(12);
+            let commit = crate::residency::available_commit();
+            let cap = if pressure || commit.is_some_and(|c| c < (6 << 30)) {
+                SPARE
+            } else if commit.is_some_and(|c| c < (10 << 30)) {
+                4
+            } else {
+                6
+            };
+            limit = limit.min(cap);
         }
     }
     SPARES.store(limit, Ordering::Relaxed);
@@ -68,9 +83,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    if let Ok(mut pool) = TEXTURES_SMALL.try_lock() {
+        pool.reclaim(tick, limit.min(2), true);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
+        let staging_limit = if crate::residency::upload_refused() {
             0
+        } else if critical {
+            1
         } else if pressure {
             2
         } else if crate::residency::limited_host_ram() {
@@ -79,6 +99,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             limit.min(STAGING_KEPT)
         };
         pool.reclaim(tick, staging_limit, true);
+    }
+    if let Ok(mut pool) = STAGING_TABLE.try_lock() {
+        let table_limit = if crate::residency::upload_refused() || critical || pressure { 0 } else { 1 };
+        pool.reclaim(tick, table_limit, true);
     }
 }
 
@@ -89,10 +113,16 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     }
 }
 
-/// Milliseconds until a piece given back is used again. (It was three
-/// frames, a tenth of a second while the title shows a loading screen at 30
-/// a second, with up to 18 submissions in the air.)
-const REST: u64 = 2500;
+/// Milliseconds until a texture heap piece given back is used again. Every
+/// dropped `HostTexture` has already waited `bury_lag()` completed GPU
+/// submissions after fence completion, so 350 ms keeps a wide safety margin
+/// without quarantining 1+ GiB of evicted driving-burst textures.
+const REST: u64 = 350;
+/// Staging upload pieces are only dropped after their GPU copy fence completes
+/// (`HostList::reset` or `ahead::Worker::drain_slot`) and are never sampled by
+/// shaders, so an 80 ms rest recycles staging blocks rapidly under driving
+/// bursts while keeping a safe margin.
+const STAGING_REST: u64 = 80;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -186,6 +216,17 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    fn free_bytes(&self) -> u64 {
+        self.0.values().copied().sum()
+    }
+
+    fn can_fit(&self, len: u64, align: u64) -> bool {
+        self.0.iter().any(|(&start, &size)| {
+            let at = start.next_multiple_of(align);
+            at + len <= start + size
+        })
+    }
 }
 
 /// A part of a block.
@@ -207,6 +248,10 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Streaming zone group (`0` = empty/untagged, `1` = persistent boot/core,
+    /// `2+` = world zone epochs advancing every 256 MiB so each city district
+    /// packs into its own 16 MiB heaps and reclaims whole blocks on exit).
+    zone: u32,
 }
 
 struct Pool<B> {
@@ -217,20 +262,113 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Size of each block in bytes.
+    block_size: u64,
+    /// Optional atomic byte counter kept in sync with live blocks so
+    /// `texture_room()` / `memory()` never take the pool mutex.
+    tracked: Option<&'static AtomicU64>,
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
 }
 
 impl<B: Clone> Pool<B> {
+    #[cfg_attr(not(test), allow(dead_code))]
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Self::new_sized(most, BLOCK, None)
+    }
+
+    const fn new_sized(most: usize, block_size: u64, tracked: Option<&'static AtomicU64>) -> Pool<B> {
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            block_size,
+            tracked,
+            retry_growth_at: 0,
+        }
+    }
+
+    /// Picks a ripe block for `(len, align)`:
+    /// - When `zone == 0` (staging pools): packs into the fullest ripe partial
+    ///   block, falling back to the first ripe empty block.
+    /// - When `zone != 0` (zone-grouped texture pools): keeps each streaming
+    ///   zone isolated in its own 16 MiB heaps (`same zone` -> `empty block` ->
+    ///   nearest non-core zone -> core fallback) so persistent boot textures
+    ///   never pin evicted district blocks with fragmented holes.
+    fn pick_ripe_block(&mut self, len: u64, align: u64, ripe: Ripe, zone: u32) -> Option<(usize, u64)> {
+        let mut same_zone: Option<(u64, usize)> = None;
+        let mut first_empty: Option<usize> = None;
+        let mut other_stream: Option<(u32, u64, usize)> = None;
+        let mut other_core: Option<(u64, usize)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            if !ripe.is(block) {
+                continue;
+            }
+            if block.free.whole(self.block_size) {
+                if first_empty.is_none() && len <= self.block_size {
+                    first_empty = Some(i);
+                }
+            } else if block.free.can_fit(len, align) {
+                let free = block.free.free_bytes();
+                if zone == 0 || block.zone == zone {
+                    if same_zone.is_none_or(|(best_free, _)| free < best_free) {
+                        same_zone = Some((free, i));
+                    }
+                } else if block.zone > 1 {
+                    let dist = block.zone.abs_diff(zone);
+                    if other_stream.is_none_or(|(bd, bf, _)| (dist, free) < (bd, bf)) {
+                        other_stream = Some((dist, free, i));
+                    }
+                } else if other_core.is_none_or(|(best_free, _)| free < best_free) {
+                    other_core = Some((free, i));
+                }
+            }
+        }
+        let chosen = if zone == 0 {
+            same_zone.map(|(_, i)| i).or(first_empty)?
+        } else {
+            same_zone
+                .map(|(_, i)| i)
+                .or(first_empty)
+                .or_else(|| other_stream.map(|(_, _, i)| i))
+                .or_else(|| other_core.map(|(_, i)| i))?
+        };
+        let block = self.blocks[chosen].as_mut()?;
+        let start = block.free.take(len, align)?;
+        if zone != 0 && block.zone == 0 {
+            block.zone = zone;
+        }
+        Some((chosen, start))
+    }
+
+    fn ripe_free_bytes(&self, ripe: Ripe) -> u64 {
+        self.blocks
+            .iter()
+            .flatten()
+            .filter(|b| ripe.is(b))
+            .map(|b| b.free.free_bytes())
+            .sum()
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, make)
+        self.take_ripe_gated(len, align, now, Ripe::ALL, true, make)
+    }
+
+    fn take_gated(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        may_grow: bool,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_gated(len, align, now, Ripe::ALL, may_grow, make)
     }
 
     /// Non-blocking variant of [`Pool::take_ripe`]: attempts to cut a piece from
@@ -238,26 +376,24 @@ impl<B: Clone> Pool<B> {
     /// lock. Returns `(piece, need_ahead)` where `need_ahead` is true when fewer
     /// than `ripe.ahead` empty blocks remain and a background pre-allocation
     /// should top them up.
-    fn try_take_ripe(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> (Option<(Piece, B, bool, u64)>, bool) {
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+    fn try_take_ripe(&mut self, len: u64, align: u64, now: u64, ripe: Ripe, zone: u32) -> (Option<(Piece, B, bool, u64)>, bool) {
+        if len == 0 || len > if ripe.ahead > 0 { self.block_size } else { self.block_size / 2 } {
             return (None, false);
         }
         self.rested(now);
-        let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
-            }
-        }
+        let mut found = self.pick_ripe_block(len, align, ripe, zone);
         if found.is_none() && ripe.ahead > 0 {
             let mut unripe: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = unripe.into_iter().find_map(|(_, i)| {
+                let b = self.blocks[i].as_mut()?;
+                let start = b.free.take(len, align)?;
+                if zone != 0 && b.zone == 0 {
+                    b.zone = zone;
+                }
+                Some((i, start))
+            });
         }
         let Some((i, start)) = found else {
             return (None, false);
@@ -270,8 +406,13 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-            need_ahead = empty < ripe.ahead && now >= self.retry_growth_at;
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(self.block_size)).count();
+            let ripe_free = self.ripe_free_bytes(ripe);
+            // NEVER call `resource::room_lately()` under the pool lock (it calls
+            // `resource::room()` -> `pool::texture_room()`); caller checks room outside.
+            need_ahead = empty < ripe.ahead
+                && ripe_free < (ripe.ahead as u64) * self.block_size
+                && now >= self.retry_growth_at;
         }
         let block = self.blocks[i].as_mut().unwrap();
         let again = start < block.used_to;
@@ -290,30 +431,34 @@ impl<B: Clone> Pool<B> {
 
     /// The same from a block that is ripe, if one has room; `make` makes one
     /// ahead too, when few are empty.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn take_ripe(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         ripe: Ripe,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_gated(len, align, now, ripe, true, make)
+    }
+
+    fn take_ripe_gated(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        may_grow: bool,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { self.block_size } else { self.block_size / 2 } {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
-            }
-        }
+        let mut found = self.pick_ripe_block(len, align, ripe, 0);
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
@@ -324,6 +469,9 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
+                if !may_grow {
+                    return None;
+                }
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
@@ -336,8 +484,9 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(self.block_size)).count();
             if empty < ripe.ahead
+                && may_grow
                 && let Some(memory) = self.grow(now, &mut make)
             {
                 self.add(memory, ripe.started);
@@ -371,12 +520,26 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(self.block_size),
+            used_to: 0,
+            made,
+            since: crate::host::now_ms(),
+            zone: 0,
+        });
+        if let Some(tracked) = self.tracked {
+            tracked.fetch_add(self.block_size, Ordering::Relaxed);
+        }
         i
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.give_after(piece, now, REST);
+    }
+
+    fn give_after(&mut self, piece: Piece, now: u64, rest: u64) {
+        self.resting.push_back((now + rest, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -395,7 +558,10 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
-                any |= block.free.whole(BLOCK);
+                if block.free.whole(self.block_size) {
+                    block.zone = 0;
+                    any = true;
+                }
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -403,17 +569,25 @@ impl<B: Clone> Pool<B> {
         if sweep || any || most < self.spare {
             self.spare = most;
             let mut spare = 0;
+            let mut dropped_bytes = 0u64;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if block.as_ref().is_some_and(|b| b.free.whole(self.block_size)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
+                        dropped_bytes += self.block_size;
                     }
                 }
+            }
+            if dropped_bytes > 0
+                && let Some(tracked) = self.tracked
+            {
+                tracked.fetch_sub(dropped_bytes, Ordering::Relaxed);
             }
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -425,8 +599,17 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static TEXTURE_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+static STAGING_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+static TEXTURES: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::new_sized(SPARE_KEPT, TEXTURE_BLOCK, Some(&TEXTURE_POOL_BYTES)));
+static TEXTURES_SMALL: Mutex<Pool<ID3D12Heap>> =
+    Mutex::new(Pool::new_sized(SPARE_KEPT, SMALL_TEXTURE_BLOCK, Some(&TEXTURE_POOL_BYTES)));
+static STAGING: Mutex<Pool<Upload>> =
+    Mutex::new(Pool::new_sized(STAGING_KEPT, STAGING_BLOCK, Some(&STAGING_POOL_BYTES)));
+static STAGING_TABLE: Mutex<Pool<Upload>> =
+    Mutex::new(Pool::new_sized(2, STAGING_TABLE_BLOCK, Some(&STAGING_POOL_BYTES)));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -436,54 +619,74 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 static HELD: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// by us that new textures take first. Lock-free so `resource::room()` never
+/// contends with or deadlocks against `TEXTURES` / `TEXTURES_SMALL`.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    TEXTURE_POOL_BYTES.load(Ordering::Relaxed).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [
+        TEXTURE_POOL_BYTES.load(Ordering::Relaxed) >> 20,
+        STAGING_POOL_BYTES.load(Ordering::Relaxed) >> 20,
+    ]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+pub(crate) struct StagingPiece(Piece, bool);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        if self.1 {
+            lock(&STAGING_TABLE).give_after(self.0, now(), STAGING_REST);
+        } else {
+            lock(&STAGING).give_after(self.0, now(), STAGING_REST);
+        }
     }
 }
 
-/// `bytes` of upload memory, all zeros: the buffer it lies in, where in
-/// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+/// `bytes` of upload memory: the buffer it lies in, where in that buffer, its
+/// mapping, and whether the slice was recycled (`again`: the caller must zero
+/// it on its worker thread if detiling does not overwrite every subresource).
+/// `None`: not pooled.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8, bool)> {
+    staging_for(host, bytes, false)
+}
+
+/// Like [`staging`], routing persistent table-sampled textures (`table = true`)
+/// into their own 8 MiB pool so they never pin 32 MiB ephemeral upload blocks.
+pub(crate) fn staging_for(
+    host: &crate::host::Host,
+    bytes: u64,
+    table: bool,
+) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8, bool)> {
     if !on() {
         return None;
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
-        // while commit is short; those a draw samples now still get one.)
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
+    let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+    let may_grow = !(speculative && !crate::residency::allow_staging_growth(false));
+    let use_table = table && bytes <= STAGING_TABLE_BLOCK / 2;
+    let pool = if use_table { &STAGING_TABLE } else { &STAGING };
+    let block_size = if use_table { STAGING_TABLE_BLOCK } else { STAGING_BLOCK };
+    let (piece, memory, again) = lock(pool).take_gated(bytes, 512, now(), may_grow, || {
+        let (buffer, data) = host.upload_buffer(block_size)?;
+        crate::host::name(&buffer, || {
+            if use_table {
+                "staging of table textures (a block)".into()
+            } else {
+                "staging of textures (a block)".into()
+            }
+        });
         Some(Upload(buffer, data))
     })?;
-    let owned = StagingPiece(piece);
+    let owned = StagingPiece(piece, use_table);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
-    if again {
-        // What is not detiled into it (an unmapped texture) uploads zeros,
-        // as from a buffer of its own.
-        // SAFETY: the piece is ours alone.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-    }
-    Some((owned, memory.0, piece.start, data))
+    Some((owned, memory.0, piece.start, data, again))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -493,6 +696,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    small: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -530,7 +734,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            if gone.small {
+                lock(&TEXTURES_SMALL).give(gone.piece, now());
+            } else {
+                lock(&TEXTURES).give(gone.piece, now());
+            }
         }
         left
     }
@@ -701,9 +909,14 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        small,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -716,13 +929,13 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
-/// Creates one 64 MiB default-heap block for pooled textures and makes it
-/// resident and mapped into the card's address space. Always called OUTSIDE
-/// `TEXTURES.lock()` so `victory-list` threads never block on kernel D3D12
-/// heap allocation or residency waits.
-fn make_texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+/// Creates one default-heap block of `block_size` bytes for pooled textures
+/// and makes it resident and mapped into the card's address space. Always
+/// called OUTSIDE the pool lock so `victory-list` threads never block on
+/// kernel D3D12 heap allocation or residency waits.
+fn make_texture_block(device: &ID3D12Device, block_size: u64) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: BLOCK,
+        SizeInBytes: block_size,
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
@@ -748,7 +961,7 @@ fn make_texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
 }
 
 /// Signals a single background worker (`victory-pool-grow`) to pre-allocate
-/// empty 64 MiB texture blocks up to `Ripe::now().ahead` off the critical path
+/// empty texture blocks up to `Ripe::now().ahead` off the critical path
 /// of `victory-list` threads.
 fn grow_texture_ahead(device: &ID3D12Device) {
     struct GrowDevice(ID3D12Device);
@@ -774,27 +987,35 @@ fn grow_texture_ahead(device: &ID3D12Device) {
                     slot.take().unwrap()
                 };
                 loop {
-                    let ripe = Ripe::now();
-                    let t = now();
-                    let need = {
-                        let pool = lock(&TEXTURES);
-                        if ripe.ahead == 0 || !pool.can_grow(t) {
-                            false
-                        } else {
-                            let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-                            empty < ripe.ahead
-                        }
-                    };
-                    if !need {
+                    if !crate::resource::room_lately() {
                         break;
                     }
+                    let ripe = Ripe::now();
+                    let t = now();
+                    let target: Option<(&'static Mutex<Pool<ID3D12Heap>>, u64)> = [
+                        (&TEXTURES, ripe.ahead, TEXTURE_BLOCK),
+                        (&TEXTURES_SMALL, ripe.ahead.min(2), SMALL_TEXTURE_BLOCK),
+                    ]
+                    .into_iter()
+                    .find_map(|(pool_mutex, want, bsize)| {
+                        let pool = lock(pool_mutex);
+                        if want == 0 || !pool.can_grow(t) {
+                            return None;
+                        }
+                        let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(bsize)).count();
+                        let ripe_free = pool.ripe_free_bytes(ripe);
+                        (empty < want && ripe_free < (want as u64) * bsize).then_some((pool_mutex, bsize))
+                    });
+                    let Some((pool_mutex, bsize)) = target else {
+                        break;
+                    };
                     let made_at = crate::host::submissions().0;
-                    match make_texture_block(&device.0) {
+                    match make_texture_block(&device.0, bsize) {
                         Some(heap) => {
-                            lock(&TEXTURES).add(heap, made_at);
+                            lock(pool_mutex).add(heap, made_at);
                         }
                         None => {
-                            lock(&TEXTURES).note_growth_refused(now());
+                            lock(pool_mutex).note_growth_refused(now());
                             break;
                         }
                     }
@@ -808,6 +1029,24 @@ fn grow_texture_ahead(device: &ID3D12Device) {
     {
         *slot = Some(GrowDevice(device.clone()));
         grower.wake.notify_one();
+    }
+}
+
+/// Streaming bytes allocated into standard texture pools, advancing the active
+/// world zone group every 256 MiB (`>> 28`) after world boot (`frame > 300`).
+static ZONE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Zone group ID for a newly placed texture:
+/// - `1`: Core/Boot textures (first ~10 s of world, `frame <= 300`: UI, HUD,
+///   player, sky, shared vehicles/materials) — isolated in their own heaps so
+///   they never pin transient city-district heaps.
+/// - `2+`: World streaming zones advancing every 256 MiB of new textures.
+fn texture_zone(bytes: u64, small: bool) -> u32 {
+    if small || crate::frame::current() <= 300 {
+        1
+    } else {
+        let total = ZONE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        2u32.saturating_add((total >> 28) as u32)
     }
 }
 
@@ -840,33 +1079,44 @@ pub(crate) unsafe fn texture(
         return None;
     }
     let align = info.Alignment.max(1);
-    let ripe = Ripe::now();
+    let small = info.SizeInBytes <= SMALL_TEXTURE_MAX;
+    let pool_mutex = if small { &TEXTURES_SMALL } else { &TEXTURES };
+    let block_size = if small { SMALL_TEXTURE_BLOCK } else { TEXTURE_BLOCK };
+    let mut ripe = Ripe::now();
+    if small {
+        ripe.ahead = ripe.ahead.min(2);
+    }
     let tick = now();
-    let (taken, need_ahead) = lock(&TEXTURES).try_take_ripe(info.SizeInBytes, align, tick, ripe);
+    let zone = texture_zone(info.SizeInBytes, small);
+    let (taken, need_ahead) = lock(pool_mutex).try_take_ripe(info.SizeInBytes, align, tick, ripe, zone);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again, block_made) = match taken {
         Some(hit) => {
-            if need_ahead {
+            if need_ahead && crate::resource::room_lately() {
                 grow_texture_ahead(device);
             }
             hit
         }
         None => {
-            let max_len = if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 };
-            if info.SizeInBytes == 0 || info.SizeInBytes > max_len || !lock(&TEXTURES).can_grow(tick) {
+            let max_len = if ripe.ahead > 0 { block_size } else { block_size / 2 };
+            if info.SizeInBytes == 0 || info.SizeInBytes > max_len || !lock(pool_mutex).can_grow(tick) {
                 return None;
             }
             let made_at = crate::host::submissions().0;
-            let Some(new_heap) = make_texture_block(device) else {
-                lock(&TEXTURES).note_growth_refused(now());
+            let Some(new_heap) = make_texture_block(device, block_size) else {
+                lock(pool_mutex).note_growth_refused(now());
                 return None;
             };
             let (hit, need_more) = {
-                let mut pool = lock(&TEXTURES);
+                let mut pool = lock(pool_mutex);
                 pool.add(new_heap, made_at);
-                pool.try_take_ripe(info.SizeInBytes, align, now(), Ripe::now())
+                let mut r = Ripe::now();
+                if small {
+                    r.ahead = r.ahead.min(2);
+                }
+                pool.try_take_ripe(info.SizeInBytes, align, now(), r, zone)
             };
-            if need_more {
+            if need_more && crate::resource::room_lately() {
                 grow_texture_ahead(device);
             }
             hit?
@@ -879,15 +1129,15 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            give_back_with(&made, piece, small);
             made_now(&made, block_made);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, block_size);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = lock(pool_mutex).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
@@ -903,7 +1153,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(pool_mutex).give(piece, now());
             None
         }
     }
@@ -912,6 +1162,37 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zone_grouped_blocks_isolate_core_from_streaming_zones() {
+        let mut pool: Pool<u32> = Pool::new_sized(4, 16 << 20, None);
+        pool.add(10, 0);
+        pool.add(20, 0);
+        pool.add(30, 0);
+        // Core texture (zone 1) takes block 0.
+        let (core, _) = pool.try_take_ripe(1 << 20, 65536, 0, Ripe::ALL, 1);
+        let core = core.unwrap().0;
+        // District A textures (zone 2) take empty block 1 (NOT mixed into core block 0!).
+        let (a1, _) = pool.try_take_ripe(2 << 20, 65536, 0, Ripe::ALL, 2);
+        let a1 = a1.unwrap().0;
+        let (a2, _) = pool.try_take_ripe(2 << 20, 65536, 0, Ripe::ALL, 2);
+        let a2 = a2.unwrap().0;
+        assert_ne!(a1.block, core.block);
+        assert_eq!(a1.block, a2.block);
+        // District B texture (zone 3) takes empty block 2 (isolated from District A & Core).
+        let (b1, _) = pool.try_take_ripe(2 << 20, 65536, 0, Ripe::ALL, 3);
+        let b1 = b1.unwrap().0;
+        assert_ne!(b1.block, core.block);
+        assert_ne!(b1.block, a1.block);
+        // Evicting District A frees its entire 16 MiB block cleanly while Core stays pinned!
+        pool.give(a1, 100);
+        pool.give(a2, 100);
+        pool.reclaim(100 + REST + 1, 0, true);
+        assert_eq!(pool.blocks(), 2);
+        assert!(pool.blocks[a1.block].is_none());
+        assert!(pool.blocks[core.block].is_some());
+        assert!(pool.blocks[b1.block].is_some());
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
@@ -1108,12 +1389,17 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096).unwrap();
+            let (piece, _, at, data, again1) = staging(host, 4096).unwrap();
+            assert!(!again1);
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).rested(u64::MAX);
-            let (_piece, _, _, data) = staging(host, 4096).unwrap();
+            let (_piece, _, _, data, again2) = staging(host, 4096).unwrap();
+            assert!(again2);
+            if again2 {
+                std::ptr::write_bytes(data, 0, 4096);
+            }
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());

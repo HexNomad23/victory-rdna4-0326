@@ -616,7 +616,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 10 * 9
     {
         return None;
     }
@@ -652,7 +652,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 10 * 9
     {
         return None;
     }
@@ -788,6 +788,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
+#[allow(dead_code)]
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
     if bytes > 256 << 10 {
@@ -1382,14 +1383,14 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 192 << 20;
+    let kept_limit: usize = if crate::residency::limited_host_ram() { 64 << 20 } else { 192 << 20 };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if (kept > 0 || crate::residency::limited_host_ram()) && total > kept_limit {
             break;
         }
         kept += 1;
@@ -3131,12 +3132,10 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// and High RAM bands; Calm is unchanged.
 fn window_budget() -> Option<u64> {
     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MB.get_or_init(|| {
-        std::env::var("VICTORY_WINDOW_BUDGET_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .map(|v| v.saturating_mul(1 << 20))
+    *MB.get_or_init(|| match std::env::var("VICTORY_WINDOW_BUDGET_MB") {
+        Ok(v) => v.trim().parse::<u64>().ok().filter(|&v| v > 0).map(|v| v.saturating_mul(1 << 20)),
+        Err(_) if crate::residency::limited_host_ram() => Some(1024 << 20),
+        Err(_) => None,
     })
 }
 
@@ -3197,17 +3196,27 @@ pub(crate) fn let_go_idle() {
         match *band {
             crate::host::RamBand::Calm => {}
             crate::host::RamBand::Watch => {
-                idle_ms = idle_ms.min(10_000);
+                idle_ms = idle_ms.min(12_000);
                 keep = bytes;
             }
             crate::host::RamBand::High => {
-                idle_ms = idle_ms.min(2_000);
-                keep = bytes / 2;
-                pressured = true;
+                // Only aggressively shrink loose windows & flag pressure when
+                // system commit is genuinely tight (< 2 GiB), not merely
+                // because `working >= total/2` on a 32 GiB host.
+                const GIB: u64 = 1 << 30;
+                if commit < 2 * GIB {
+                    idle_ms = idle_ms.min(5_000);
+                    keep = bytes / 2;
+                    pressured = true;
+                } else {
+                    idle_ms = idle_ms.min(12_000);
+                    keep = bytes;
+                }
             }
         }
     }
     trim_exact_pool(pressured);
+    trim_loose_pool(pressured);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3215,10 +3224,15 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        // In-place windows (`s.place.is_some()`) and ReBAR `GPU_UPLOAD` windows
+        // (`s.mapped`) allocate ZERO host system RAM; exclude both from host
+        // `window_budget` eviction so VRAM-resident loose windows never thrash.
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
+                s.place.is_none()
+                    && !s.mapped
+                    && Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
@@ -3251,10 +3265,50 @@ pub(crate) fn let_go_idle() {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
+        // Recycle plain loose `shared_buffer`s through GPU quarantine so
+        // streaming across Leonida does not thrash `CreateCommittedResource`.
+        recycle_or_retire_loose(shadow);
     }
+}
+
+/// Live loose-window (total count, copied host-RAM MiB, ReBAR VRAM MiB,
+/// in-place MiB, descriptor-pinned host-RAM MiB, loose-pool MiB) & exact-view
+/// counts/MiB for periodic diagnostics.
+pub(crate) fn summary_mb() -> [u64; 8] {
+    let (loose_n, copied_bytes, bar_bytes, inplace_bytes, pinned_bytes) = {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        let (mut copied, mut bar, mut inplace, mut pinned) = (0u64, 0u64, 0u64, 0u64);
+        for s in loose.values() {
+            if !seen.insert(Arc::as_ptr(s) as usize) {
+                continue;
+            }
+            if s.place.is_some() {
+                inplace += s.len;
+            } else if s.mapped {
+                bar += s.len;
+            } else {
+                copied += s.len;
+                if crate::host::references(&s.buffer) > 1 {
+                    pinned += s.len;
+                }
+            }
+        }
+        (seen.len() as u64, copied, bar, inplace, pinned)
+    };
+    let loose_pool_bytes = LOOSE_POOL.lock().unwrap_or_else(|e| e.into_inner()).bytes;
+    let exact_n = EXACT.count.load(Ordering::Relaxed) as u64;
+    let exact_pool_bytes = EXACT.pool.lock().unwrap_or_else(|e| e.into_inner()).bytes;
+    [
+        loose_n,
+        copied_bytes >> 20,
+        bar_bytes >> 20,
+        inplace_bytes >> 20,
+        pinned_bytes >> 20,
+        loose_pool_bytes >> 20,
+        exact_n,
+        exact_pool_bytes >> 20,
+    ]
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -3331,6 +3385,12 @@ impl Shadow {
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Raw COM pointer identity of this shadow's active host `ID3D12Resource`.
+    #[inline]
+    pub(crate) fn buffer_raw(&self) -> usize {
+        windows::core::Interface::as_raw(&self.buffer) as usize
     }
 
     /// Whether it is no copy but title memory in place (`crate::inplace`).
@@ -3455,6 +3515,18 @@ impl Shadow {
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
             return;
+        }
+        if self.mapped {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    start = format_args!("{:#x}", self.start),
+                    len = self.len,
+                    address = format_args!("{address:#x}"),
+                    write_len = len,
+                    "shader wrote to a GPU_UPLOAD (ReBAR) loose window; CPU readback will cross PCIe WC"
+                );
+            }
         }
         // Mark the shadow as GPU-written even when discovered via
         // `VICTORY_PICKED_WRITES` (e.g., bindless ped skinning buffers) so
@@ -5491,12 +5563,6 @@ pub(crate) fn evict_epoch() -> u64 {
     SHADOW_EVICTED.load(Ordering::Acquire)
 }
 
-/// Invalidates per-list descriptor caches (`ListViews`) when a late-written CBV
-/// page is promoted to (or removed from) in-place unified memory.
-pub(crate) fn note_in_place_promoted() {
-    SHADOW_EVICTED.fetch_add(1, Ordering::SeqCst);
-}
-
 fn found_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let changed = LOOSE_CHANGED.load(Ordering::Acquire);
     let shadow = FOUND_LOOSE.with(|r| {
@@ -5577,37 +5643,96 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Retires all loose window copies (copied or in-place) overlapping `[at, at + len)`
+/// when the title frees or decommits OS virtual memory so stale 4 MiB / 512 KiB
+/// shadow copies do not linger in `MEM_PRIVATE` after `VirtualFree`/`XMemFreeDefault`.
+pub(crate) fn loose_let_go(at: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let gone: Vec<Arc<Shadow>> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        let any = map
+            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .any(|(key, _)| key.0 + key.1 > at);
+        if !any {
+            return;
+        }
+        drop(map);
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .filter(|(key, _)| key.0 + key.1 > at)
+            .map(|(key, _)| *key)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        SHADOW_EVICTED.fetch_add(1, Ordering::SeqCst);
+        keys.into_iter().filter_map(|key| map.remove(&key)).collect()
+    };
+    for shadow in gone {
+        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        recycle_or_retire_loose(shadow);
+    }
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
 pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
+    let back = WINDOW.max(crate::inplace::MAX_SECTION_WINDOW);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
-            .map(|(key, _)| *key)
-            .collect();
-        if !keys.is_empty() {
-            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        // Fast shared-read check so frequent `title_memory_remapped` calls
+        // never take `LOOSE.write()` when no placed window overlaps `[at, end)`.
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let any_loose = map
+            .range((at.saturating_sub(back), 0)..(end, 0))
+            .any(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at);
+        drop(map);
+        if any_loose {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(u64, u64)> = map
+                .range((at.saturating_sub(back), 0)..(end, 0))
+                .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
+                .map(|(key, _)| *key)
+                .collect();
+            if !keys.is_empty() {
+                LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+            }
+            gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
         }
-        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
+    let mut buf_gone = false;
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
-        let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
-                gone.extend(entry.shadow.take());
+        let map = buffers_read();
+        let any_buf = map
+            .range(..(end, 0))
+            .rev()
+            .take(256)
+            .any(|(_, entry)| entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()));
+        drop(map);
+        if any_buf {
+            let mut map = buffers();
+            for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+                if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                    gone.extend(entry.shadow.take());
+                    buf_gone = true;
+                }
             }
         }
     }
-    if !gone.is_empty() {
+    if buf_gone {
         BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
-        SHADOW_EVICTED.fetch_add(1, Ordering::SeqCst);
     }
     let n = gone.len() as u64;
     if n > 0 {
@@ -5672,11 +5797,9 @@ pub(crate) fn with_in_place<R>(
             return hit;
         }
     }
-    let Some(shadow) = lookup(address, len, false) else {
-        return crate::inplace::with_late_cbv(address, len, f?);
-    };
+    let shadow = lookup(address, len, false)?;
     if !shadow.in_place() {
-        return crate::inplace::with_late_cbv(address, len, f?);
+        return None;
     }
     if quick_find() {
         // Populate `FOUND_IN_PLACE` only for permanent registered title buffers
@@ -5844,6 +5967,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     } else if !big && let Some(placed) = crate::inplace::place_for(key.0, buf_len, false) {
         (Shadow::placed(placed, key.0, buf_len, false), false)
     } else {
+        crate::host::note_shared_src(0, size);
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{buf_len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
@@ -5851,7 +5975,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let (buffer, card) = match card_for(size) {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{buf_len:#x} on the card", key.0));
-                tracing::info!(
+                tracing::debug!(
                     start = format_args!("{:#x}", key.0),
                     len = buf_len,
                     "a buffer's host copy is in the card's memory"
@@ -6106,6 +6230,80 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// GPU-quarantined recycling pool for evicted plain loose-window `shared_buffer`s
+/// (reuses exact-size 256 KiB..4 MiB buffers so driving across streaming zones
+/// does not thrash `CreateCommittedResource`/`MakeResident`).
+static LOOSE_POOL: Mutex<ExactPool<RecycledBuffer>> = Mutex::new(ExactPool::new());
+const LOOSE_POOL_MAX_BYTES: u64 = 64 << 20;
+const LOOSE_POOL_MAX_ITEM: u64 = 4 << 20;
+
+fn pop_loose_pool(len: u64) -> Option<RecycledBuffer> {
+    if len == 0 || len > LOOSE_POOL_MAX_ITEM {
+        return None;
+    }
+    let clock = ExactClock::now();
+    LOOSE_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_ready(len, clock.frame, clock.finished_sub)
+}
+
+fn recycle_or_retire_loose(shadow: Arc<Shadow>) {
+    if shadow.place.is_none()
+        && shadow.card.is_none()
+        && !shadow.mapped
+        && shadow.len <= LOOSE_POOL_MAX_ITEM
+        && !crate::residency::upload_refused()
+        && Arc::strong_count(&shadow) == 1
+        && crate::host::references(&shadow.buffer) == 1
+    {
+        let limit = if crate::residency::critical_commit() {
+            16 << 20
+        } else if crate::residency::pressured() {
+            48 << 20
+        } else {
+            LOOSE_POOL_MAX_BYTES
+        };
+        let clock = ExactClock::now();
+        let retired_sub = clock.started_sub.saturating_add(clock.queued_sub);
+        let mut pool = LOOSE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.graduate(clock.frame, clock.finished_sub);
+        if pool.bytes.saturating_add(shadow.len) <= limit {
+            let len = shadow.len;
+            let recycled = RecycledBuffer {
+                buffer: shadow.buffer.clone(),
+                data: shadow.data as usize,
+                dirty_len: len,
+            };
+            drop(shadow);
+            let _ = pool.push_quarantine(clock.frame, retired_sub, len, recycled, limit);
+            return;
+        }
+    }
+    crate::host::retire(shadow);
+}
+
+fn trim_loose_pool(pressured: bool) {
+    let clock = ExactClock::now();
+    let drained = {
+        let mut pool = LOOSE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.graduate(clock.frame, clock.finished_sub);
+        let critical = crate::residency::critical_commit();
+        if crate::residency::upload_refused() {
+            pool.trim_ready_to(0)
+        } else if critical {
+            pool.trim_ready_to(16 << 20)
+        } else if pressured {
+            pool.trim_ready_to(32 << 20)
+        } else {
+            Vec::new()
+        }
+    };
+    if !drained.is_empty() {
+        crate::host::drop_async(drained);
+    }
+}
+
 fn loose(
     address: u64,
     end: u64,
@@ -6113,12 +6311,56 @@ fn loose(
     any: bool,
     cache_hint: Option<(u64, u64, u64, u64)>,
 ) -> Option<Arc<Shadow>> {
-    let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         note_loose_use(shadow, address, end, unsized_ask);
     };
+    // Zero-copy physical-section fast path (`VICTORY_INPLACE >= 1`): when a
+    // sized ask outside 32-bit ported memory lies inside a single contiguous
+    // mapped view run of an `xmem` section, place a 0-byte `ID3D12Resource`
+    // directly in a chunked `OpenExistingHeapFromAddress1` heap over our
+    // shared section window instead of allocating a duplicate `shared_buffer`.
+    if !unsized_ask
+        && !crate::port::wanted(address, end.saturating_sub(address))
+        && let Some((run_start, run_len, section, run_offset)) =
+            crate::inplace::section_run(address, end.saturating_sub(address))
+    {
+        if quick_find() && let Some(shadow) = found_loose(run_start, run_len) {
+            note(&shadow);
+            return Some(shadow);
+        }
+        {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(shadow) = map.get(&(run_start, run_len)) {
+                if quick_find() {
+                    remember_loose(run_start, run_len, LOOSE_CHANGED.load(Ordering::SeqCst), shadow);
+                }
+                note(shadow);
+                return Some(shadow.clone());
+            }
+        }
+        if let Some(placed) = crate::inplace::place_section(run_start, run_len, section, run_offset, true) {
+            let prepared = Shadow::placed(placed, run_start, run_len, true);
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&(run_start, run_len)) {
+                let existing = existing.clone();
+                drop(map);
+                drop(prepared);
+                if quick_find() {
+                    remember_loose(run_start, run_len, LOOSE_CHANGED.load(Ordering::SeqCst), &existing);
+                }
+                note(&existing);
+                return Some(existing);
+            }
+            let shadow = Arc::new(prepared);
+            note(&shadow);
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+            map.insert((run_start, run_len), shadow.clone());
+            return Some(shadow);
+        }
+    }
+    let (cell, _) = window_of(address, end, WINDOW);
+    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     let exact_only = !(unsized_ask && tails()) && !(any && fine() && !unsized_ask);
     if exact_only && quick_find() && let Some(shadow) = found_loose(named.0, named.1) {
         if let Some((orig_len, buf_changed, gap_lo, gap_hi)) = cache_hint {
@@ -6178,7 +6420,19 @@ fn loose(
         shadow.mapped = true;
         Some((shadow, false))
     } else {
-        let (buffer, data) = host()?.shared_buffer(len)?;
+        let (buffer, data) = if let Some(recycled) = pop_loose_pool(len) {
+            let data = recycled.data as *mut u8;
+            if recycled.dirty_len > 0 {
+                let clear = (recycled.dirty_len as usize).min(len as usize);
+                // SAFETY: `data` is persistently mapped for `len` bytes and
+                // graduated past frame quarantine and GPU submission retirement.
+                unsafe { std::ptr::write_bytes(data, 0, clear) };
+            }
+            (recycled.buffer, data)
+        } else {
+            crate::host::note_shared_src(1, len);
+            host()?.shared_buffer(len)?
+        };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
         // With room for windows on the card (`window_card_most`): shaders get a
         // buffer there, and the one just made is the CPU's side.
@@ -6613,6 +6867,7 @@ impl ExactStore {
         } else {
             // Allocate completely outside all locks so list threads never
             // serialize on D3D12 resource creation.
+            crate::host::note_shared_src(2, alloc_size);
             let (buffer, data) = host()?.shared_buffer(alloc_size)?;
             crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
             // SAFETY: a live buffer.
@@ -6668,15 +6923,49 @@ impl ExactStore {
         Some(out)
     }
 
-    /// Graduates retired entries and, under host memory pressure, trims ready
-    /// pooled buffers outside the lock to return RAM to the OS while keeping a
-    /// warm 64 MiB working set under soft pressure (0 under critical commit).
+    /// Graduates retired entries and, only under critical commit pressure,
+    /// prunes idle map entries directly to `retire` (steady-state eviction
+    /// already feeds `ExactPool` via `maybe_prune` so buffers recycle with
+    /// zero `CreateCommittedResource` churn).
     fn trim(&self, now_frame: u64, finished_sub: u64, pressured: bool) {
+        let critical = crate::residency::critical_commit();
+        if critical {
+            let dead: Vec<Arc<Shadow>> = {
+                let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<(u64, u64)> = map
+                    .iter()
+                    .filter_map(|(&key, (shadow, last_frame))| {
+                        let idle = now_frame >= last_frame.load(Ordering::Relaxed).saturating_add(EXACT_IDLE_FRAMES);
+                        (idle
+                            && Arc::strong_count(shadow) == 1
+                            && crate::host::references(&shadow.buffer) == 1)
+                            .then_some(key)
+                    })
+                    .collect();
+                let mut removed = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if let Some((shadow, _)) = map.remove(&key) {
+                        removed.push(shadow);
+                    }
+                }
+                self.count.store(map.len(), Ordering::Relaxed);
+                removed
+            };
+            for shadow in dead {
+                crate::host::retire(shadow);
+            }
+        }
         let drained = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.graduate(now_frame, finished_sub);
-            if pressured {
-                let keep = if crate::residency::critical_commit() { 0 } else { 64 << 20 };
+            if critical || pressured {
+                let keep = if crate::residency::upload_refused() {
+                    0
+                } else if critical {
+                    16 << 20
+                } else {
+                    64 << 20
+                };
                 pool.trim_ready_to(keep)
             } else {
                 Vec::new()

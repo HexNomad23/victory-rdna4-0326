@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -654,7 +653,21 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        // NVMe + software BCPack/zlib workers run at NORMAL (0):
+                        // strictly below victory-submit (+2) and critical GPU/render
+                        // threads (+1), while preventing BELOW_NORMAL (-1) starvation
+                        // that stalls strict in-order DirectStorage completion batches.
+                        #[cfg(windows)]
+                        // SAFETY: adjusts only this worker thread's priority.
+                        unsafe {
+                            windows_sys::Win32::System::Threading::SetThreadPriority(
+                                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                0, // THREAD_PRIORITY_NORMAL
+                            );
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
@@ -837,7 +850,7 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
@@ -1471,22 +1484,43 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    with_source(
+        request,
+        |hr| fail(hr, "reading the source"),
+        |source| {
+            // The console's order: zlib first, then BCPack.
+            if bc != 0 && options & ZLIB != 0 {
+                thread_local! {
+                    static PACKED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                PACKED.with_borrow_mut(|packed| {
+                    let inter = request.intermediate_size as usize;
+                    if packed.len() < inter {
+                        packed.resize(inter, 0);
+                    }
+                    let n = inflate(source, &mut packed[..inter]).map_err(|hr| fail(hr, "zlib"))?;
+                    let result = into_destination(request, size, |out| match tables {
+                        Some(tables) => bcpack::decode(bc, &packed[..n], out, tables)
+                            .map(|()| out.len())
+                            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                        None => unreachable!(),
+                    });
+                    if packed.capacity() > 2 << 20 {
+                        packed.clear();
+                        packed.shrink_to_fit();
+                    }
+                    result
+                })
+            } else {
+                into_destination(request, size, |out| match tables {
+                    Some(tables) => bcpack::decode(bc, source, out, tables)
+                        .map(|()| out.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                    None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+                })
+            }
+        },
+    )?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1583,18 +1617,37 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// A compressed request's source: borrowed from memory, or read from the file
+/// into a reusable per-worker scratch buffer (zero heap churn per chunk).
+fn with_source<T>(
+    request: &Request,
+    on_read_err: impl FnOnce(HRESULT) -> HRESULT,
+    f: impl FnOnce(&[u8]) -> Result<T, HRESULT>,
+) -> Result<T, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return f(bytes);
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    thread_local! {
+        static SOURCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SOURCE.with_borrow_mut(|buf| {
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
+        let read_res = read_into(request, &mut buf[..size]);
+        let res = match read_res {
+            Ok(()) => f(&buf[..size]),
+            Err(hr) => Err(on_read_err(hr)),
+        };
+        if buf.capacity() > 4 << 20 {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        res
+    })
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1720,44 +1773,55 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
-    // A page the title has just made, or a view the host refuses for a moment (commit
-    // or address space short while a load maps many at once), can come right a little
-    // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
-    // about 1.5 s in all).
-    static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let retries = *RETRIES.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
-    });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
-    let mut tries = 0;
-    while !written && tries < retries {
-        std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
-        tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+    thread_local! {
+        static PAGE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    if written {
-        super::xmem::pages_written(pages, offset, n);
-        if tries > 0 {
-            tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
+    PAGE_SCRATCH.with_borrow_mut(|data| {
+        if data.len() < len {
+            data.resize(len, 0);
         }
-        Ok(())
-    } else {
-        let known = super::xmem::pages_known(pages, offset, len);
-        tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
-        // Said aloud: the title never reads a request's result
-        // (it only polls for completion), so a destination left unwritten
-        // is a model or texture that silently holds whatever its pages
-        // held before.
-        tracing::warn!(
-            offset,
-            len,
-            pages = pages.len(),
-            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
-        );
-        Err(E_INVALIDARG)
-    }
+        let n = fill(&mut data[..len])?;
+        // A page the title has just made, or a view the host refuses for a moment (commit
+        // or address space short while a load maps many at once), can come right a little
+        // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
+        // about 1.5 s in all).
+        static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let retries = *RETRIES.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
+        });
+        let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+        let mut tries = 0;
+        while !written && tries < retries {
+            std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
+            tries += 1;
+            written = super::xmem::write_physical(pages, offset, &data[..n]);
+        }
+        if data.capacity() > 2 << 20 {
+            data.clear();
+            data.shrink_to_fit();
+        }
+        if written {
+            super::xmem::pages_written(pages, offset, n);
+            if tries > 0 {
+                tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
+            }
+            Ok(())
+        } else {
+            let known = super::xmem::pages_known(pages, offset, len);
+            tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
+            // Said aloud: the title never reads a request's result
+            // (it only polls for completion), so a destination left unwritten
+            // is a model or texture that silently holds whatever its pages
+            // held before.
+            tracing::warn!(
+                offset,
+                len,
+                pages = pages.len(),
+                "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
+            );
+            Err(E_INVALIDARG)
+        }
+    })
 }
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.

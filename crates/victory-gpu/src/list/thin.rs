@@ -70,6 +70,10 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// True once any command beyond `RESET`/`CLOSE` (or an external API call)
+    /// has been recorded, so idle pool lists that only `Reset` + `Close` never
+    /// materialize and pin a host `ID3D12CommandAllocator`.
+    has_work: bool,
 }
 
 impl Drop for Front {
@@ -96,6 +100,7 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.has_work = false;
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -103,6 +108,9 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if op != RESET && op != CLOSE {
+            self.has_work = true;
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -116,6 +124,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work = true;
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -169,6 +178,15 @@ impl Front {
 
     fn close(&mut self) {
         if self.closed {
+            return;
+        }
+        if !self.has_work {
+            // Empty `[RESET, CLOSE]` list (e.g. GTA 6's idle command-list pool):
+            // drop without scheduling on `victory-list` so no `HostList` or
+            // `ID3D12CommandAllocator` is materialized and pinned for it.
+            self.closed = true;
+            self.words.clear();
+            self.recording = None;
             return;
         }
         self.put(CLOSE, &[]);
@@ -317,6 +335,35 @@ impl Recording {
     }
 }
 
+/// Maximum closed back lists retained in [`BACKS`]. GTA 6 records ~240 lists
+/// per frame; keeping 384 avoids per-frame `Box<List>` + `HostList` thrashing
+/// while still bounding burst allocations.
+const MAX_BACKS: usize = 384;
+
+/// Current count of cached empty back-list shells in [`BACKS`].
+pub(crate) fn backs_len() -> usize {
+    held(&BACKS).len()
+}
+
+/// Drops excess cached back-list shells under memory pressure.
+pub(crate) fn trim_backs(keep: usize) {
+    let dropped: Vec<Box<List>> = {
+        let mut backs = held(&BACKS);
+        if backs.len() <= keep {
+            return;
+        }
+        backs
+            .drain(keep..)
+            // SAFETY: pointers in `BACKS` were created with `Box::into_raw` in
+            // `back_list` and are owned exclusively by `BACKS` with `host: None`.
+            .map(|p| unsafe { Box::from_raw(p as *mut List) })
+            .collect()
+    };
+    if !dropped.is_empty() {
+        crate::host::drop_async(dropped);
+    }
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -327,7 +374,32 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            // If this recording was abandoned (never submitted/detached),
+            // return any attached HostList(s) to the unified `list::IDLE`
+            // pool so `BACKS` never traps D3D12 command allocators.
+            // SAFETY: exclusive ownership of this back list on Drop.
+            let list = unsafe { &mut *(inner.back as *mut List) };
+            for part in std::mem::take(&mut list.earlier) {
+                super::recycle_unsubmitted(part.host);
+            }
+            list.gate.clear();
+            list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            if let Some(host) = list.host.take() {
+                super::recycle_unsubmitted(host);
+            }
+            let overflow = {
+                let mut backs = held(&BACKS);
+                if backs.len() < MAX_BACKS {
+                    backs.push(inner.back);
+                    None
+                } else {
+                    // SAFETY: empty shell created with `Box::into_raw` in `back_list`.
+                    Some(unsafe { Box::from_raw(inner.back as *mut List) })
+                }
+            };
+            if let Some(list) = overflow {
+                crate::host::drop_async(list);
+            }
         }
     }
 }
@@ -339,16 +411,15 @@ fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A list shell of ours with `host: None` (the recording's leading `RESET`
+/// lazily takes a `HostList` from `list::IDLE`).
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_back(kind)).cast_const().cast()
 }
 
 fn start() {
@@ -356,6 +427,9 @@ fn start() {
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
+            // Keep command-list translation workers at NORMAL (0) so they share
+            // Cores 0-6 fairly with GTA 6's simulation and `pgStreamer` threads
+            // without starving the game.
             crate::queue::no_drain_here();
             loop {
                 let recording = {
@@ -439,6 +513,7 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     if front.closed {
         return None;
     }
+    front.has_work = true;
     front.hand_over_front();
     let recording = front.recording.as_ref()?;
     let mut inner = held(&recording.inner);

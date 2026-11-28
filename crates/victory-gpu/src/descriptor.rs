@@ -1228,8 +1228,9 @@ impl View {
     fn is_buffer(&self) -> bool {
         match self {
             View::Constant(..) | View::Placed(..) => true,
-            View::Shader(r, _) | View::Unordered(r, _, _) => {
+            View::Shader(r, desc) | View::Unordered(r, _, desc) => {
                 crate::resource::buffer_bytes(*r as This).is_some()
+                    || desc.is_some_and(|d| d[1] == 1)
             }
             View::Sampler(_) | View::ConsoleSampler(_) => false,
         }
@@ -1792,7 +1793,7 @@ fn view_at_slot(i: u32, generation: u32) -> usize {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     use std::sync::atomic::Ordering::Acquire;
     match generation >> KIND_SHIFT {
         0 => {

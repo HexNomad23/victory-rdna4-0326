@@ -247,7 +247,7 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 /// on RDNA 2 cards (issues #329, #376) 64 kept it below that with the relay
 /// on (`scripts\play.ps1 -Rdna2`).
 #[cfg(windows)]
-fn idle_most() -> usize {
+pub(crate) fn idle_most() -> usize {
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_IDLE_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(IDLE_MOST.0).min(IDLE_MOST.0)
@@ -331,6 +331,35 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// Current count of idle host lists in [`IDLE`].
+#[cfg(windows)]
+pub(crate) fn idle_len() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
+/// Returns a host list that was never submitted to the GPU (e.g. from an
+/// abandoned thin recording) back into [`IDLE`].
+#[cfg(windows)]
+pub(super) fn recycle_unsubmitted(host: crate::host::HostList) {
+    if !pools() {
+        return;
+    }
+    if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
+        crate::host::drop_async(host);
+        return;
+    }
+    host.reset();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
+        idle.0.push(Idle(host, bytes));
+        idle.1 += bytes;
+    } else {
+        drop(idle);
+        crate::host::drop_async(host);
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -340,16 +369,19 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let mut overflow = Vec::new();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
+            overflow.push(host);
             continue;
         }
         if list_ceiling().is_some_and(|most| crate::host::ALIVE[0].load(std::sync::atomic::Ordering::Relaxed) > most) {
             let spare = std::mem::take(&mut *IDLE.lock().unwrap_or_else(|e| e.into_inner()));
-            drop(spare);
+            crate::host::drop_async(spare);
+            overflow.push(host);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -360,7 +392,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
+        } else {
+            overflow.push(host);
         }
+    }
+    if !overflow.is_empty() {
+        crate::host::drop_async(overflow);
     }
 }
 
@@ -473,16 +510,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title (or thin replay) resets it. Leaving
+        // `list.host = None` lets [`reset`] acquire a host list lazily from
+        // [`IDLE`] instead of pinning hundreds of idle allocators inside
+        // closed title lists and `thin::BACKS`.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.host.take() else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -545,17 +579,13 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title (or thin replay) resets it. Leaving
+        // `(*list).host = None` keeps every idle HostList in one unified
+        // [`IDLE`] pool instead of pinning idle allocators in `thin::BACKS`.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).host.take() else {
                 continue;
             };
             let uploads =
@@ -650,6 +680,33 @@ fn new_list(
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+}
+
+/// A thin-replay back list: uses the full host-recording vtable, but starts
+/// with `host: None` so idle back lists in `thin::BACKS` never pin D3D12
+/// command allocators (the recording's leading `RESET` acquires one lazily).
+#[cfg(windows)]
+fn boxed_back(kind: u32) -> Box<List> {
+    Box::new(List {
+        object: if crate::device::newer() {
+            Object::new(&NEWER_LIST_FUNCTIONS)
+        } else {
+            Object::new(&LIST_FUNCTIONS)
+        },
+        kind,
+        put: [0; 5],
+        reserved: [0; 64],
+        graphics_root_headers: [0; 128],
+        compute_root_headers: [0; 128],
+        pipeline_shadow: [0; 8],
+        newer: [0; 256],
+        uploads: Default::default(),
+        host: None,
+        state: std::sync::Mutex::new(crate::draw::State::default()),
+        earlier: Vec::new(),
+        gate: Vec::new(),
+        thin: Default::default(),
+    })
 }
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
@@ -749,14 +806,23 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
+        for part in std::mem::take(&mut list.earlier) {
+            recycle_unsubmitted(part.host);
+        }
         list.gate.clear();
+        if let Some(host) = list.host.as_ref() {
+            host.reset();
+        } else {
+            // `fresh_list()` returns an already-open, already-reset HostList.
+            list.host = fresh_list();
+        }
+        if list.host.is_some() {
+            list.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset(pipeline);
+        }
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;

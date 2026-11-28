@@ -376,7 +376,7 @@ pub(crate) fn trim() {
     {
         return;
     }
-    let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram()).min(15_000);
     if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
         || TRIMMED.swap(true, Ordering::Relaxed)
     {
@@ -740,6 +740,14 @@ pub(crate) fn slow(key: &str) -> bool {
 /// The title pipeline with `key` took `ms` to make.
 pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
+        // Evict stale entries from `slow-pipelines.txt` once cached compiles
+        // consistently finish fast so they are no longer serialized on 1 worker.
+        if ms < SLOW_MS / 2 {
+            let mut slow = slow_ones();
+            if slow.as_mut().is_some_and(|s| s.remove(key).is_some()) {
+                USED_CHANGED.store(true, Ordering::Relaxed);
+            }
+        }
         return;
     }
     let mut slow = slow_ones();

@@ -795,9 +795,10 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        // Not view memory known by its bits, nor committed non-write-watched
+        // allocations: the kernel would refuse the asking (and, asked together
+        // with others, theirs).
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1) && !not_watched(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -1073,7 +1074,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1) && !not_watched(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.is_empty() {
@@ -1134,7 +1135,10 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
             match found {
                 Some(pages) => (vec![(first, last)], pages),
-                None => (Vec::new(), Vec::new()),
+                None => {
+                    mark_not_watched(first, last);
+                    (Vec::new(), Vec::new())
+                }
             }
         }
     });
@@ -1166,6 +1170,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             if let Some(pages) = found {
                 written.extend(pages);
                 ahead.push((first, last));
+            } else {
+                mark_not_watched(first, last);
             }
         }
     }
@@ -1800,6 +1806,49 @@ pub(crate) fn port_guard_line(frames: f64) {
         n[P6_RESTED_HOT],
         n[P6_NOT_ASKED],
     );
+}
+
+/// Committed 64 KiB blocks inside a single allocation that the kernel refused
+/// for `GetWriteWatch` (i.e. reserved without `MEM_WRITE_WATCH`, mapped files,
+/// or views not yet visited by `guard`). Skipping them in `ask_once` avoids
+/// poisoning 8 MiB `ask_run` batches and repeating failing syscalls 17x/frame.
+/// Cleared whenever memory is unmapped, remapped, or freed.
+static NOT_WATCHED: Bits = Bits::new();
+
+fn not_watched(start: usize, end: usize) -> bool {
+    NOT_WATCHED.any(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+fn mark_not_watched(first: usize, last: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if first >= last {
+        return;
+    }
+    let start = first * PAGE;
+    let end = last * PAGE;
+    // SAFETY: plain output struct queried on a virtual address.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(start as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State != MEM_COMMIT || info.AllocationBase.is_null() {
+        return;
+    }
+    let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    let covered = region_end >= end || allocation_end(info.AllocationBase as usize, start) >= end;
+    if covered {
+        for block in first..last {
+            NOT_WATCHED.set(block);
+        }
+    }
+}
+
+fn forget_not_watched(first: usize, last: usize) {
+    if !NOT_WATCHED.any(first, last) {
+        return;
+    }
+    let set: Vec<usize> = NOT_WATCHED.set_in(first, last).collect();
+    for block in set {
+        NOT_WATCHED.clear(block);
+    }
 }
 
 /// The blocks known to be view memory (renderer port #6): guarded by us
@@ -3753,9 +3802,17 @@ pub(crate) fn change_over() {
         return;
     }
     let started = std::time::Instant::now();
-    while changes() == now && started.elapsed().as_millis() < 2 {
-        for _ in 0..50 {
-            std::hint::spin_loop();
+    let mut spins = 0u32;
+    while changes() == now && started.elapsed().as_micros() < 500 {
+        spins += 1;
+        if spins <= 32 {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+        } else {
+            // Yield so `xmem`'s mapping threads actually get CPU time to finish
+            // instead of being starved by 4 `wide` threads spinning at 100%.
+            std::thread::yield_now();
         }
     }
 }
@@ -3929,9 +3986,20 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    let effective_len = if len != 0 {
+        len
+    } else if at != 0 {
+        allocation_end(at, at).saturating_sub(at)
+    } else {
+        0
+    };
+    if effective_len != 0 {
+        crate::inplace::title_memory_freeing(at, effective_len);
+        crate::shadow::loose_let_go(at as u64, effective_len as u64);
+    }
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
+    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) || NOT_WATCHED.any(at / BLOCK, at / BLOCK + 1) {
         forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
     let first = at / BLOCK;
@@ -4011,8 +4079,9 @@ fn allocation_end(at: usize, inside: usize) -> usize {
     end
 }
 
-/// What is known of `[first, last)` as view memory ([`VIEWS`]) is forgotten.
+/// What is known of `[first, last)` as view or non-write-watched memory is forgotten.
 fn forget_views(first: usize, last: usize) {
+    forget_not_watched(first, last);
     if !VIEWS.any(first, last) {
         return;
     }
@@ -4025,8 +4094,10 @@ fn forget_views(first: usize, last: usize) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
-    // A placed texture there arrives, goes or changes with no descriptor
-    // written. Clear stale HOST_WRITTEN & 30-frame partial backoff too.
+    forget_not_watched(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    // A placed texture there arrives, goes, or changes with no descriptor
+    // written. Clear stale HOST_WRITTEN & backoff too. (`xmem` maps/unmaps
+    // each alias address directly, so avoid `shown_elsewhere` lock churn here.)
     crate::descriptor::host::remapped(at, len);
     crate::texture::memory_remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.

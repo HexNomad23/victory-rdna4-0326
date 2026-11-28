@@ -141,6 +141,9 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Only pipelines containing any of these comma-separated shader stages (e.g. compute,mesh).
+        #[arg(long)]
+        stages: Option<String>,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -241,7 +244,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, stages, these } => warm::run(jobs, limit, again, used, stages, these),
         Command::Run {
             exe,
             unimplemented,
