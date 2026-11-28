@@ -723,6 +723,15 @@ extern "system" fn signal2_x(
 ) -> HRESULT {
     signal(this, fence, value)
 }
+/// `WaitX(pFence, Value, pSyncTopOfPipeParams)` (`d3d12_xs.h` slot 37 / `0x128`).
+extern "system" fn wait_x(
+    this: This,
+    fence: This,
+    value: u64,
+    _sync: *const u8,
+) -> HRESULT {
+    wait(this, fence, value)
+}
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
@@ -1172,23 +1181,40 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
-/// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
-/// pages of a pool (memory the title mapped physical pages into) at the
-/// batches' addresses. The title streams textures into pool pages
-/// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// Applies gathered `(to, from, len)` page mappings on the host runtime.
+pub(super) fn apply_page_mappings(gathered: &[(u64, u64, u64)], pool: u64) {
+    if gathered.is_empty() {
+        return;
+    }
+    let ok = if let Some(many) = crate::resource::many_page_mapper() {
+        many(gathered)
+    } else if let Some(map) = crate::resource::page_mapper() {
+        gathered.iter().all(|&(to, from, len)| map(to, from, len))
+    } else {
+        false
+    };
+    if !ok {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+    }
+}
+
+/// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`
+/// (`id3d12commandqueue_copypagemappingsbatchx.md`, `d3d12xbox_page_mapping_flags_xs.md`):
+/// maps pages of a pool at the batches' addresses **on the GPU queue timeline**
+/// (ordered behind prior submissions & fence waits on queue `this` via
+/// `behind::LANE`), honoring `D3D12XBOX_PAGE_MAPPING_FLAG_2MB_PAGES (2)`.
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
     pool_pages: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
-    let Some(map) = crate::resource::page_mapper() else {
+    if crate::resource::page_mapper().is_none() {
         return E_INVALIDARG;
-    };
+    }
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
@@ -1197,16 +1223,10 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    // Per GDKX `d3d12xbox_page_mapping_flags_xs.md`: bit 1 (`0x2`) selects 2 MiB pages.
+    let page = if flags & 2 != 0 { 2 << 20 } else { PAGE };
     let mut ok = true;
-    let many = crate::resource::many_page_mapper();
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
-            gathered.push((to, from, len));
-            true
-        }
-        None => map(to, from, len),
-    };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
             continue;
@@ -1215,25 +1235,35 @@ extern "system" fn copy_page_mappings(
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
         let mut at = b.destination;
         for r in ranges {
-            let len = u64::from(r.count) * PAGE;
+            let len = u64::from(r.count) * page;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
-            };
+            let source = pool + u64::from(r.start) * page;
+            match r.kind {
+                0 if inside(r.count) => gathered.push((at, source, len)),
+                1 if inside(1) => {
+                    for k in 0..u64::from(r.count) {
+                        gathered.push((at + k * page, source, page));
+                    }
+                }
+                2 => gathered.push((at, 0, len)),
+                3 => {}
+                _ => ok = false,
+            }
             at += len;
         }
     }
-    if let Some(many) = many {
-        ok &= many(&gathered);
-    }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping range was invalid"));
+    }
+    if !gathered.is_empty() {
+        // Apply page mappings immediately on the CPU (per `behind.rs` design
+        // note): Victory's recording/texture/shadow passes read title virtual
+        // memory before GPU execution, so deferring `CopyPageMappingsBatchX`
+        // behind queued frames causes newly streamed geometry & textures to
+        // appear unmapped for 1-2 frames and pop in suddenly.
+        let _ = this;
+        apply_page_mappings(&gathered, pool);
     }
     S_OK
 }
@@ -1248,7 +1278,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 16] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1264,6 +1294,7 @@ const METHODS: [(usize, *const ()); 15] = [
     (30, present as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
     (32, signal2_x as *const ()),            // 0x100
+    (35, wait_x as *const ()),               // 0x118 / newer 0x128 (WaitX)
 ];
 
 /// Newer titles' queues have two more methods before Signal, which moved
@@ -1277,8 +1308,8 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+const fn queue_table(newer: bool) -> [*const (); 38] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 38>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1288,8 +1319,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<38> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {

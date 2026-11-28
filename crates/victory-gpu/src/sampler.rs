@@ -43,7 +43,11 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            if self.mip == 1 && crate::host::aniso_point_mip() {
+                0x54
+            } else {
+                0x55
+            }
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };

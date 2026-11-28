@@ -44,23 +44,19 @@ const SWIZZLED: u32 = 0x100;
 const ROW_MAJOR: u32 = 1;
 const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
+const ALLOW_UNORDERED_ACCESS: u32 = 4;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
 
-/// The mode the console's library picks for a description: linear for 1D,
-/// the XOR render and depth modes for targets, else 4 KiB standard
-/// (`.ttpf` textures without a mode of their own use it).
-///
-/// shortcut: the rule of the library's older optimal-mode function (any
-/// size, 2D, 3D and cubes alike); `XGSuggestSwizzleMode` itself is newer
-/// than every copy we could check. Revisit if streamed textures come out
-/// scrambled.
+/// The mode the console's library picks for a description (`scarlett-tex-layouts.md`
+/// & `xg_xs.h`): linear for 1D, `64KB_Z_X` for depth, `64KB_R_X` for render
+/// targets, UAVs, or MSAA, else `4KB_S`.
 fn suggested(desc: &ResourceDesc) -> Swizzle {
     if desc.dimension == TEXTURE_1D {
         Swizzle::LINEAR
     } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
         Swizzle::SW_64KB_Z_X
-    } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
+    } else if desc.flags & (ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS) != 0 || desc.samples > 1 {
         Swizzle::SW_64KB_R_X
     } else {
         Swizzle::SW_4KB_S
@@ -389,17 +385,21 @@ extern "system" fn copy_into(
         return E_INVALIDARG;
     }
     let offset = c.texture.planes[plane as usize].offset as usize;
+    let tiled_len = a.tiled - offset;
+    let tiled_addr = tiled as usize + offset;
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
-            std::slice::from_raw_parts_mut(tiled.add(offset), a.tiled - offset),
+            std::slice::from_raw_parts_mut(tiled.add(offset), tiled_len),
             std::slice::from_raw_parts(linear, a.linear),
         )
     };
     let r = a
         .layout
         .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
-    if r.is_err() {
+    if r.is_ok() {
+        victory_gpu::kernel_will_write(tiled_addr, tiled_len);
+    } else {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
     }
     result(r)

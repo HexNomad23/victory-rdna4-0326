@@ -38,11 +38,11 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
+const CHUNK: usize = 2048;
 /// Keep room for the old pool's usual 1,024 chunks, with a byte ceiling
 /// for buffers that grew while they were recording.
 const MAX_SPARE_CHUNKS: usize = 1024;
-const MAX_SPARE_WORDS: usize = (16 * 1024 * 1024) / size_of::<u64>();
+const MAX_SPARE_WORDS: usize = (32 * 1024 * 1024) / size_of::<u64>();
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -135,6 +135,14 @@ impl Front {
     }
 
     fn hand_over(&mut self) {
+        self.hand_over_at(false);
+    }
+
+    fn hand_over_front(&mut self) {
+        self.hand_over_at(true);
+    }
+
+    fn hand_over_at(&mut self, front: bool) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
@@ -148,7 +156,13 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            let mut ready = held(&READY);
+            if front {
+                ready.push_front(recording.clone());
+            } else {
+                ready.push_back(recording.clone());
+            }
+            drop(ready);
             WORK.notify_one();
         }
     }
@@ -282,7 +296,9 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) = crate::descriptor::host::batch_list_copies(|| {
+                translate(back, &chunk, || self.abandoned.load(Acquire))
+            });
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -351,7 +367,14 @@ fn start() {
                         }
                     }
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let ((), retired) = crate::host::collect_retire_batch(|| recording.run());
+                    if !retired.is_empty() {
+                        crate::host::retire_resources_batch(retired);
+                    }
+                }))
+                .is_err()
+                {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -416,7 +439,7 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     if front.closed {
         return None;
     }
-    front.hand_over();
+    front.hand_over_front();
     let recording = front.recording.as_ref()?;
     let mut inner = held(&recording.inner);
     if inner.scheduled {
@@ -505,8 +528,8 @@ plain! {
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
-    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
+    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u32, mask: u32, flags: u32);
+    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64, flags: u32);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
 }
 
@@ -608,8 +631,36 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 || groups.is_null() {
+        front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]);
+        return;
+    }
+    // Serialize the barrier groups and their referenced GLOBAL (16B) / TEXTURE
+    // (64B) / BUFFER (40B) arrays contiguously so replay passes real barrier
+    // descriptions instead of NULL.
+    // SAFETY: title passes `count` valid `TitleBarrierGroup` entries.
+    let slice = unsafe { std::slice::from_raw_parts(groups.cast::<super::TitleBarrierGroup>(), count as usize) };
+    let mut flat = Vec::with_capacity(slice.len() * 64);
+    let mut valid_groups = 0u32;
+    for g in slice {
+        let elem = match g.kind {
+            0 => 16usize,
+            1 => 64usize,
+            2 => 40usize,
+            _ => continue,
+        };
+        if g.count == 0 || g.ptr.is_null() {
+            continue;
+        }
+        let bytes = (g.count as usize).saturating_mul(elem);
+        flat.extend_from_slice(&g.kind.to_le_bytes());
+        flat.extend_from_slice(&g.count.to_le_bytes());
+        // SAFETY: `g.count` structs of `elem` bytes at `g.ptr`.
+        flat.extend_from_slice(unsafe { std::slice::from_raw_parts(g.ptr, bytes) });
+        valid_groups += 1;
+    }
+    front(this).put_with(BARRIER_GROUPS, &[u64::from(valid_groups), flat.len() as u64], &[&flat]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -769,6 +820,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
+                crate::descriptor::host::flush_list_copy_batch();
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
@@ -780,7 +832,41 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let byte_len = w.get(1).copied().unwrap_or(0) as usize;
+                if n == 0 || byte_len == 0 || w.len() <= 2 {
+                    super::barrier_groups(list, n as u32, std::ptr::null());
+                } else {
+                    // SAFETY: serialized in `barrier_groups` above.
+                    let payload = unsafe {
+                        std::slice::from_raw_parts(w[2..].as_ptr().cast::<u8>(), byte_len)
+                    };
+                    let mut groups = Vec::with_capacity(n);
+                    let mut off = 0usize;
+                    while off + 8 <= payload.len() && groups.len() < n {
+                        let kind = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
+                        let gcount = u32::from_le_bytes(payload[off + 4..off + 8].try_into().unwrap());
+                        off += 8;
+                        let elem = match kind {
+                            0 => 16usize,
+                            1 => 64usize,
+                            2 => 40usize,
+                            _ => break,
+                        };
+                        let bytes = (gcount as usize).saturating_mul(elem);
+                        if off + bytes > payload.len() {
+                            break;
+                        }
+                        groups.push(super::TitleBarrierGroup {
+                            kind,
+                            count: gcount,
+                            ptr: payload[off..].as_ptr(),
+                        });
+                        off += bytes;
+                    }
+                    super::barrier_groups(list, groups.len() as u32, groups.as_ptr().cast());
+                }
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

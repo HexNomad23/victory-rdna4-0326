@@ -143,14 +143,19 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let mut seen = vec![false; self.nodes.len()];
+        let mut has_var = vec![false; self.atoms.len()];
+        let mut vars = Vec::new();
+        let mut stack = vec![b];
         while let Some(b) = stack.pop() {
-            let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            let idx = b.0 as usize;
+            let (v, lo, hi) = self.nodes[idx];
+            if v == TERMINAL || seen[idx] {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            seen[idx] = true;
+            if !has_var[v as usize] {
+                has_var[v as usize] = true;
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -378,13 +383,16 @@ impl Bools {
 
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+        let mut memo = Map::default();
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
             if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, true, &mut memo);
             } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, false, &mut memo);
             }
         }
         b

@@ -45,7 +45,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -157,6 +157,11 @@ pub(super) struct Lane<W: Work> {
     work: Condvar,
     /// Something was done, or a look at the line ended.
     moved: Condvar,
+    /// Dekker wait-flag protocol so `wake()` skips locking `state` whenever
+    /// `victory-submit` is actively running instead of sleeping on `work`.
+    wake_asked: AtomicU64,
+    waiting: std::sync::atomic::AtomicBool,
+    has_items: std::sync::atomic::AtomicBool,
 }
 
 impl<W: Work> Lane<W> {
@@ -174,6 +179,9 @@ impl<W: Work> Lane<W> {
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
+            wake_asked: AtomicU64::new(0),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+            has_items: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -198,6 +206,8 @@ impl<W: Work> Lane<W> {
             Self::put(&mut state, queue, what, mark);
         }
         state.asked += 1;
+        self.has_items.store(!state.items.is_empty(), Ordering::Release);
+        self.wake_asked.fetch_add(1, Ordering::SeqCst);
         drop(state);
         self.work.notify_one();
     }
@@ -213,14 +223,24 @@ impl<W: Work> Lane<W> {
             now();
         }
         state.asked += 1;
+        self.has_items.store(!state.items.is_empty(), Ordering::Release);
+        self.wake_asked.fetch_add(1, Ordering::SeqCst);
         drop(state);
         self.work.notify_one();
     }
 
     /// Has the line looked at: something an entry stands at may have moved.
     pub(super) fn wake(&self) {
+        if !self.has_items.load(Ordering::Acquire) {
+            return;
+        }
+        self.wake_asked.fetch_add(1, Ordering::SeqCst);
+        if !self.waiting.load(Ordering::SeqCst) {
+            return;
+        }
         let mut state = self.lock();
         if state.items.is_empty() {
+            self.has_items.store(false, Ordering::Release);
             return;
         }
         state.asked += 1;
@@ -240,6 +260,7 @@ impl<W: Work> Lane<W> {
         }
         state.asked += 1;
         let ticket = state.asked;
+        self.wake_asked.fetch_add(1, Ordering::SeqCst);
         self.work.notify_one();
         while state.served < ticket {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -265,27 +286,42 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let mut seen_wake = 0u64;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
+                self.has_items.store(!state.items.is_empty(), Ordering::Release);
                 while state.asked == state.served {
+                    self.waiting.store(true, Ordering::SeqCst);
+                    let cur_wake = self.wake_asked.load(Ordering::SeqCst);
+                    if cur_wake != seen_wake {
+                        self.waiting.store(false, Ordering::Relaxed);
+                        let _ = cur_wake;
+                        break;
+                    }
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        self.waiting.store(false, Ordering::Relaxed);
+                        seen_wake = self.wake_asked.load(Ordering::SeqCst);
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        self.waiting.store(false, Ordering::Relaxed);
+                        seen_wake = self.wake_asked.load(Ordering::SeqCst);
                         if out.timed_out() {
                             break;
                         }
                     }
                 }
+                seen_wake = self.wake_asked.load(Ordering::SeqCst);
                 (state.asked, state.next)
             };
             self.look(limit);
             let mut state = self.lock();
+            self.has_items.store(!state.items.is_empty(), Ordering::Release);
             state.served = state.served.max(asked);
             drop(state);
             self.moved.notify_all();
@@ -455,6 +491,7 @@ enum Job {
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
     /// A signal of the queue's.
     Signal(usize, u64),
+    /// A GPU-timeline page-mapping batch (`CopyPageMappingsBatchX`) ordered
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,

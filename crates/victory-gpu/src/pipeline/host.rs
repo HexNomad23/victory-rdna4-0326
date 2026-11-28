@@ -457,18 +457,7 @@ impl HostPipeline {
         }
         let host = host()?;
 
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        // Older runtimes may not recognize OPTIONS19; that means no support.
-        let aniso_point_mip_supported = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool();
+        let aniso_point_mip_supported = host.aniso_point_mip;
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -568,7 +557,11 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: if !uav && (ours || kind == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                } else {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                },
                             },
                         },
                         ShaderVisibility: visibility,
@@ -581,7 +574,7 @@ impl HostPipeline {
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
+                    MipLODBias: s.mip_lod_bias.clamp(-16.0, 15.99),
                     MaxAnisotropy: s.max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
@@ -594,7 +587,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let has_vs = compute.is_none() && mesh.is_none();
+        let has_ms = compute.is_none() && mesh.is_some();
+        let has_ps = compute.is_none() && find("pixel").is_some();
+        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), has_vs, has_ms, has_ps) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
@@ -1068,12 +1064,28 @@ fn root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    has_vs: bool,
+    has_ms: bool,
+    has_ps: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
-    let input = if compute {
-        D3D12_ROOT_SIGNATURE_FLAG_NONE
-    } else {
-        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-    };
+    let mut flags = DIRECTLY_INDEXED;
+    if !compute {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+        if has_vs {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        } else {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS;
+        }
+        if !has_ms {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+        }
+        if !has_ps {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
+        }
+    }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1082,7 +1094,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input | DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
@@ -1100,7 +1112,19 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        // Intern identical root signatures per device so PSO switches with the
+        // same layout share one COM pointer (`draw.rs` skips redundant binds).
+        static CACHE: std::sync::LazyLock<
+            std::sync::Mutex<std::collections::HashMap<(usize, [u8; 32]), ID3D12RootSignature>>,
+        > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let key = (windows::core::Interface::as_raw(device) as usize, *blake3::hash(bytes).as_bytes());
+        if let Some(existing) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok((existing.clone(), bytes.to_vec()));
+        }
+        let made: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let root = cache.entry(key).or_insert_with(|| made.clone()).clone();
+        Ok((root, bytes.to_vec()))
     }
 }
 
@@ -1174,7 +1198,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ms = compile(&dxc, dir.path(), MS, "ms_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, root_blob) = root_signature(&host.device, &[], &[], false, false, true, true).unwrap();
         let mut g = GraphicsState::default();
         // This pipeline has only a color target, with no depth buffer.
         g.depth.DepthEnable = false.into();
@@ -1247,8 +1271,8 @@ mod tests {
             assert_eq!(runtime_refuses(flags), None);
         }
         if sm66 {
-            assert!(root_signature(&host.device, &[], &[], false).is_ok());
-            assert!(root_signature(&host.device, &[], &[], true).is_ok());
+            assert!(root_signature(&host.device, &[], &[], false, true, false, true).is_ok());
+            assert!(root_signature(&host.device, &[], &[], true, false, false, false).is_ok());
         }
     }
 
@@ -1312,7 +1336,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, root_blob) = root_signature(&host.device, &[], &[], false, true, false, true).unwrap();
 
         let mut g = GraphicsState::default();
         // WARP can ignore depth bounds with DepthEnable off even when it

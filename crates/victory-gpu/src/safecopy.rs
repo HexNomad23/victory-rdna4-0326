@@ -93,6 +93,32 @@ std::arch::global_asm!(
     "test r9, r9",
     "jz 6f",
     "vpcmpeqd ymm5, ymm5, ymm5",
+    // Fast 128-byte (2 cache-line) unchanged-block skip: reads only host-owned
+    // `[rdx]` (card) and `[r8]` (held) so title memory `[rcx]` is untouched and
+    // SEH recovery labels remain exact on the per-32-byte path below.
+    "1:",
+    "cmp r9, 4",
+    "jb 2f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vpcmpeqb ymm0, ymm0, ymmword ptr [r8]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vpcmpeqb ymm1, ymm1, ymmword ptr [r8 + 32]",
+    "vpand ymm0, ymm0, ymm1",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vpcmpeqb ymm2, ymm2, ymmword ptr [r8 + 64]",
+    "vpand ymm0, ymm0, ymm2",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vpcmpeqb ymm3, ymm3, ymmword ptr [r8 + 96]",
+    "vpand ymm0, ymm0, ymm3",
+    "vpmovmskb eax, ymm0",
+    "cmp eax, -1",
+    "jne 2f",
+    "add rcx, 128",
+    "add rdx, 128",
+    "add r8, 128",
+    "sub r9, 4",
+    "jnz 1b",
+    "jmp 6f",
     "2:",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
@@ -125,7 +151,7 @@ std::arch::global_asm!(
     "add rdx, 32",
     "add r8, 32",
     "dec r9",
-    "jnz 2b",
+    "jnz 1b",
     "6:",
     "victory_safe_merge_failed:",
     "vzeroupper",
@@ -513,7 +539,7 @@ mod tests {
         let title = unsafe { std::slice::from_raw_parts(pages.0, pages.1) }.to_vec();
         let mut seen = title.clone();
         let mut differ = Vec::new();
-        for (n, byte) in [(0usize, 11), (1, 12), (63, 31), (64, 0), (65, 12), (200, 11), (383, 31)] {
+        for (n, byte) in [(0usize, 15), (1, 16), (63, 31), (64, 0), (65, 16), (200, 15), (383, 31)] {
             seen[n * 32 + byte] ^= 0x11;
             differ.push(n);
         }
@@ -532,7 +558,7 @@ mod tests {
         assert!(bits.iter().all(|&b| b == 0));
         // The second page is not there. Classify only the first page's
         // header and tail changes, leaving the third page untouched.
-        for (n, byte) in [(0, 11), (1, 12), (200, 12)] {
+        for (n, byte) in [(0, 15), (1, 16), (200, 16)] {
             seen[n * 32 + byte] ^= 0x22;
         }
         let unread = seen[4096..].to_vec();

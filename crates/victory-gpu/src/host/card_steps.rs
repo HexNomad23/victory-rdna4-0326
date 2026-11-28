@@ -106,6 +106,9 @@ fn placed_order() -> bool {
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
+/// Diagnostic breakdown of [`BEHIND_PLACED`] refusals: `[same_list, cross_list, unknown]`.
+static PLACED_REFUSED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
@@ -616,6 +619,9 @@ fn pool_most() -> Option<usize> {
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Refusal reasons since the last frame-rate line (always tracked so release
+/// logs identify exactly why submissions fell back to waiting).
+static REFUSED_WHY: Mutex<Option<std::collections::BTreeMap<&'static str, u64>>> = Mutex::new(None);
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -830,9 +836,12 @@ impl Host {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut map = REFUSED_WHY.lock().unwrap_or_else(|e| e.into_inner());
+                    *map.get_or_insert_with(Default::default).entry(why).or_default() += 1;
+                }
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
                 None
             }
         }
@@ -841,7 +850,21 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let mut behind = None;
+        let chosen = match plan(&does, stage(), placed_order(), &mut behind) {
+            Ok(chosen) => chosen,
+            Err(why) => {
+                if why == BEHIND_PLACED {
+                    let bucket = match behind {
+                        Some((p, r)) if steps[p].0 == steps[r].0 => 0,
+                        Some(_) => 1,
+                        None => 2,
+                    };
+                    PLACED_REFUSED[bucket].fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(why);
+            }
+        };
         // Every fill of the submission, taken or not: one done on the CPU is
         // done now too, not after the wait ([`late`]).
         if late::on()
@@ -1009,20 +1032,28 @@ impl Host {
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
-        // (11,000 slots a frame in a street, two descriptors each: on
-        // several threads, a slot always on the same one, in the steps'
-        // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                }
+        // Acquire `SHADER_HEAPS` once per worker chunk instead of per slot.
+        let slot_ops: Vec<(usize, u32, u64, u32)> = ops
+            .iter()
+            .filter_map(|op| match op.to {
+                To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                _ => None,
+            })
+            .collect();
+        if slot_ops.len() < 256 {
+            crate::descriptor::constant_slots_batch(&slot_ops, &own.between);
+        } else {
+            // Partition by slot group (index / 4) so duplicate writes to the same
+            // slot stay strictly ordered on one worker thread.
+            const PARTS: usize = 4;
+            let mut buckets: [Vec<(usize, u32, u64, u32)>; PARTS] = Default::default();
+            for item in slot_ops {
+                buckets[(item.1 as usize / 4) % PARTS].push(item);
             }
-        });
+            crate::land::each_under(PARTS, &|part| {
+                crate::descriptor::constant_slots_batch(&buckets[part], &own.between);
+            });
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1099,15 +1130,36 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
-        stage(),
-        d[0],
-        d[1],
-        d[2] / 1024.0,
-        d[3],
-    );
+    let pr = [0, 1, 2].map(|i| PLACED_REFUSED[i].swap(0, Ordering::Relaxed));
+    let refused_reasons = REFUSED_WHY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    if refused_reasons.is_empty() {
+        tracing::info!(
+            "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+             copies, {:.1} KB; {:.2} submissions refused and waited",
+            stage(),
+            d[0],
+            d[1],
+            d[2] / 1024.0,
+            d[3],
+        );
+    } else {
+        let mut by: Vec<_> = refused_reasons.into_iter().collect();
+        by.sort_unstable_by_key(|(_, n)| std::cmp::Reverse(*n));
+        let summary: Vec<String> = by.into_iter().take(4).map(|(w, n)| format!("{n}x {w}")).collect();
+        tracing::info!(
+            "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+             copies, {:.1} KB; {:.2} submissions refused and waited ({}; placed same={} cross={} other={})",
+            stage(),
+            d[0],
+            d[1],
+            d[2] / 1024.0,
+            d[3],
+            summary.join("; "),
+            pr[0],
+            pr[1],
+            pr[2],
+        );
+    }
     if late::on() {
         // (Index 3 counts in all, the others since the last line.)
         let c: Vec<f64> = late::COUNTS

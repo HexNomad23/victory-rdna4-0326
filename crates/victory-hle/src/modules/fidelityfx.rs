@@ -695,7 +695,7 @@ fn record_dispatch(
             list.texture(r.resource.cast::<Object>(), w)
                 .filter(|&(_, state)| state == w)
         });
-        let Some((texture, _)) = texture else {
+        let Some((texture, state)) = texture else {
             once!(
                 warn,
                 index,
@@ -723,6 +723,12 @@ fn record_dispatch(
             );
             return PARAMETER;
         }
+        let texture = if index == 0 {
+            list.sanitize_hdr(&texture, dispatch.render_size, state)
+                .unwrap_or(texture)
+        } else {
+            texture
+        };
         r.resource = texture.as_raw();
         textures.push(texture);
     }

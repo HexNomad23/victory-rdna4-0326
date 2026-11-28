@@ -578,19 +578,45 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
+    beside_span(at, len).map(|(view_lo, _, beside_lo)| beside_lo + (at - view_lo))
+}
+
+/// Like [`beside`], returning the full contiguous mapped view span
+/// `(view_lo, view_hi, beside_lo)` containing `[at, at + len)` so callers
+/// holding `title_memory_reading` can cache it across adjacent pieces without
+/// re-acquiring the global `VIEWS` lock.
+pub(crate) fn beside_span(at: usize, len: usize) -> Option<(usize, usize, usize)> {
     let known = {
         let v = views();
+        let (&base, &(bytes, section, offset)) = v.views.range(..=at).next_back()?;
+        let end = base.saturating_add(bytes);
+        if at.saturating_add(len) > end {
+            // Fall back to multi-view run cover if it spans adjacent views.
+            let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
+                return None;
+            };
+            let found = v.whole.iter().find(|w| w.0 == section).map(|w| (at, at + len, w.1, offset));
+            if let Some((lo, hi, wbase, off)) = found {
+                return (wbase != 0).then(|| (lo, hi, wbase + off as usize));
+            }
+            None
+        } else {
+            v.whole.iter().find(|w| w.0 == section).map(|w| (base, end, w.1, offset))
+        }
+    };
+    if let Some((lo, hi, base, offset)) = known {
+        return (base != 0).then(|| (lo, hi, base + offset as usize));
+    }
+    let mut v = views_mut();
+    let (lo, hi, section, offset) = if let Some((&base, &(bytes, section, offset))) = v.views.range(..=at).next_back()
+        && at.saturating_add(len) <= base.saturating_add(bytes)
+    {
+        (base, base + bytes, section, offset)
+    } else {
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
             return None;
         };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
-    };
-    if let Some((base, offset)) = known {
-        return (base != 0).then(|| base + offset as usize);
-    }
-    let mut v = views_mut();
-    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-        return None;
+        (at, at + len, section, offset)
     };
     let base = match v.whole.iter().find(|w| w.0 == section) {
         Some(w) => w.1,
@@ -606,7 +632,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
             base
         }
     };
-    (base != 0).then(|| base + offset as usize)
+    (base != 0).then(|| (lo, hi, base + offset as usize))
 }
 
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),

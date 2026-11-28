@@ -96,6 +96,9 @@ struct Adopted {
     count: usize,
     slots: &'static [AtomicU8],
     chunks: &'static [AtomicU8],
+    /// 8-byte aligned view of `chunks` (same backing allocation, padded to a
+    /// multiple of 8 bytes) so `take()` skips 8 empty chunks per load.
+    chunks_u64: &'static [AtomicU64],
     writers: &'static [AtomicUsize],
 }
 
@@ -118,14 +121,20 @@ fn adopt_now(start: u64, count: u32) -> bool {
     // (Never freed: a store of the title's may be marking while the heap
     // goes; a few MB at most.)
     let slots = leak(count);
-    let chunks = leak(count.div_ceil(CHUNK));
+    let chunk_count = count.div_ceil(CHUNK);
+    let chunks_words = chunk_count.div_ceil(8);
+    let chunks_u64: &'static [AtomicU64] = Box::leak((0..chunks_words).map(|_| AtomicU64::new(0)).collect());
+    // SAFETY: `AtomicU8` has alignment 1 and size 1, identical bit layout to
+    // the bytes of `AtomicU64`, and `chunks_u64` is leaked for `'static` with
+    // `chunks_words * 8 >= chunk_count`.
+    let chunks: &'static [AtomicU8] = unsafe { std::slice::from_raw_parts(chunks_u64.as_ptr().cast::<AtomicU8>(), chunk_count) };
     let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
-    *adopted = Some(Adopted { start, count, slots, chunks, writers });
+    *adopted = Some(Adopted { start, count, slots, chunks, chunks_u64, writers });
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -176,6 +185,20 @@ fn marked(a: &Adopted, index: u32) -> bool {
     a.slots.get(index as usize).is_some_and(|s| s.load(Acquire) != 0)
 }
 
+/// Puts taken marks back when a descriptor read was incomplete.
+pub(crate) fn retry_marks(start: u64, slots: impl Iterator<Item = u32>) {
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = adopted.as_ref().filter(|a| a.start == start) else {
+        return;
+    };
+    for slot in slots
+        .map(|slot| slot as usize)
+        .filter(|&slot| slot < a.count)
+    {
+        mark_slot(slot);
+    }
+}
+
 /// The marked slots of the heap at `start`, each mark cleared, as runs of
 /// slots `(first, count)`; `None` if it is not the marked heap.
 pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
@@ -184,22 +207,31 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let a = adopted.as_ref().filter(|a| a.start == start)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut n = 0u64;
-    for (c, chunk) in a.chunks.iter().enumerate() {
-        if chunk.load(Relaxed) == 0 {
+    let total_chunks = a.chunks.len();
+    for (w, word) in a.chunks_u64.iter().enumerate() {
+        if word.load(Relaxed) == 0 {
             continue;
         }
-        // Cleared before its slots are read: a mark set meanwhile sets it again.
-        chunk.swap(0, AcqRel);
-        let first = c * CHUNK;
-        for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)].iter().enumerate() {
-            if slot.load(Relaxed) == 0 || slot.swap(0, AcqRel) == 0 {
+        let base_c = w * 8;
+        let end_c = (base_c + 8).min(total_chunks);
+        for c in base_c..end_c {
+            let chunk = &a.chunks[c];
+            if chunk.load(Relaxed) == 0 {
                 continue;
             }
-            let index = (first + i) as u32;
-            n += 1;
-            match runs.last_mut() {
-                Some((at, len)) if *at + *len == index => *len += 1,
-                _ => runs.push((index, 1)),
+            // Cleared before its slots are read: a mark set meanwhile sets it again.
+            chunk.swap(0, AcqRel);
+            let first = c * CHUNK;
+            for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)].iter().enumerate() {
+                if slot.load(Relaxed) == 0 || slot.swap(0, AcqRel) == 0 {
+                    continue;
+                }
+                let index = (first + i) as u32;
+                n += 1;
+                match runs.last_mut() {
+                    Some((at, len)) if *at + *len == index => *len += 1,
+                    _ => runs.push((index, 1)),
+                }
             }
         }
     }
@@ -498,12 +530,13 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         if lo < hi {
             COPIES[0].fetch_add(1, Relaxed);
             // Each slot whose first word now lies in the copy and is a view's.
-            let mut slot = (lo - start).div_ceil(32);
+            let mut slot = (lo - start) / 32;
             let mut marked = 0;
-            while start + slot * 32 + 4 <= hi {
+            while start + slot * 32 + 16 <= hi {
                 let at = start + slot * 32;
                 // SAFETY: just written by the copy, inside the heap.
-                if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
+                let head = unsafe { (at as *const [u32; 4]).read_unaligned() };
+                if crate::descriptor::is_valid_view_header(head) {
                     mark_slot(slot as usize);
                     marked += 1;
                 }
@@ -635,6 +668,9 @@ mod tests {
         mark(start - 32);
         mark(start + 1000 * 32);
         assert_eq!(take(start).unwrap(), [(5, 2), (300, 1), (999, 1)]);
+        assert_eq!(take(start).unwrap(), []);
+        retry_marks(start, [5, 6, 999].into_iter());
+        assert_eq!(take(start).unwrap(), [(5, 2), (999, 1)]);
         assert_eq!(take(start).unwrap(), []);
         assert!(take(start + 32).is_none());
         let_go(start);

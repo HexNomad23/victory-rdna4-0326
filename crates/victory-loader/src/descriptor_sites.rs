@@ -39,7 +39,9 @@ pub struct Site {
 }
 
 /// The six record stores of the table fillers (game_scarlett_master.exe
-/// 1.0.2.1, image offsets).
+/// 1.0.2.1, image offsets): the six single-slot loops in +0x4d9efd0 and
+/// +0x4eec8e0. (Note: +0x4d9f25f is a 128-byte raw constant-buffer uploader,
+/// NOT a descriptor store, so hooking it only injected bogus non-view marks.)
 pub const SITES: [Site; 6] = [
     // +0x4d9efd0, loop 1: [rcx+rsi]
     Site { window: 0x4d9f04f, store: 10, len: 5, bytes: &[0x81, 0xe1, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc5, 0xfc, 0x11, 0x04, 0x31, 0x0f, 0xb6, 0x47, 0x0b, 0x39, 0xc5] },
@@ -81,28 +83,54 @@ fn lea_of(store: &[u8]) -> Option<[u8; 4]> {
     Some([0x48 | u8::from(x) << 1 | u8::from(b), 0x8d, 0x04, sib])
 }
 
-/// The code at `to` for the store `store` at `at`: the store, the marks, back
-/// to `at + store.len()`.
+/// The code at `to` for the store `store` at `at`: pre-mark, the store,
+/// post-mark, back to `at + store.len()`. Out-of-range stores skip straight
+/// to a single store + return with zero mark overhead.
 fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     let lea = lea_of(store)?;
-    let mut out = store.to_vec();
-    out.push(0x50); // push rax
-    out.extend(lea); // lea rax, [base+index]
-    out.extend([0x52, 0x51]); // push rdx ; push rcx
-    out.extend([0x48, 0xba]); // mov rdx, marks
-    out.extend((marks as u64).to_le_bytes());
-    out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
-    out.extend([0x48, 0x3b, 0x42, 0x08]); // cmp rax, [rdx+8]
-    out.extend([0x73, 0x18]); // jae past the marks
-    out.extend([0x48, 0xc1, 0xe8, 0x05]); // shr rax, 5: the slot
-    out.extend([0x48, 0x8b, 0x4a, 0x10]); // mov rcx, [rdx+16]
-    out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
-    out.extend([0x48, 0xc1, 0xe8, 0x07]); // shr rax, 7: the chunk
-    out.extend([0x48, 0x8b, 0x4a, 0x18]); // mov rcx, [rdx+24]
-    out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
+    let emit_mark = |out: &mut Vec<u8>| -> usize {
+        out.push(0x50); // push rax
+        out.extend(lea); // lea rax, [base+index]
+        out.extend([0x52, 0x51]); // push rdx ; push rcx
+        out.extend([0x48, 0xba]); // mov rdx, marks
+        out.extend((marks as u64).to_le_bytes());
+        out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
+        out.extend([0x48, 0x3b, 0x42, 0x08]); // cmp rax, [rdx+8]
+        let jae = out.len() + 2;
+        out.extend([0x0f, 0x83, 0, 0, 0, 0]); // jae rel32 skip
+        out.extend([0x48, 0xc1, 0xe8, 0x05]); // shr rax, 5: the slot
+        out.extend([0x48, 0x8b, 0x4a, 0x10]); // mov rcx, [rdx+16]
+        out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
+        out.extend([0x48, 0xc1, 0xe8, 0x07]); // shr rax, 7: the chunk
+        out.extend([0x48, 0x8b, 0x4a, 0x18]); // mov rcx, [rdx+24]
+        out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
+        jae
+    };
+    let patch_rel32 = |out: &mut Vec<u8>, at: usize, target: usize| -> Option<()> {
+        let disp = i32::try_from(target as isize - (at + 4) as isize).ok()?;
+        out[at..at + 4].copy_from_slice(&disp.to_le_bytes());
+        Some(())
+    };
+    let mut out = Vec::with_capacity(160);
+    // 1. Pre-mark before store
+    let pre_jae = emit_mark(&mut out);
     out.extend([0x59, 0x5a, 0x58]); // pop rcx ; pop rdx ; pop rax
-    let back = crate::console_insn::jump(to + out.len(), at + store.len())?;
-    out.extend(back);
+    // 2. Original vmovups store
+    out.extend(store);
+    // 3. Post-mark after store
+    let post_jae = emit_mark(&mut out);
+    let post_done = out.len();
+    patch_rel32(&mut out, post_jae, post_done)?;
+    out.extend([0x59, 0x5a, 0x58]); // pop rcx ; pop rdx ; pop rax
+    let back1 = crate::console_insn::jump(to + out.len(), at + store.len())?;
+    out.extend(back1);
+    // Out-of-range fast path
+    let out_of_range = out.len();
+    patch_rel32(&mut out, pre_jae, out_of_range)?;
+    out.extend([0x59, 0x5a, 0x58]); // pop rcx ; pop rdx ; pop rax
+    out.extend(store);
+    let back2 = crate::console_insn::jump(to + out.len(), at + store.len())?;
+    out.extend(back2);
     Some(out)
 }
 
@@ -189,16 +217,17 @@ mod tests {
 
     #[test]
     fn the_sites_lea_their_stores_address() {
-        let leas: Vec<[u8; 4]> = SITES.iter().map(|s| lea_of(&s.bytes[s.store..s.store + s.len]).unwrap()).collect();
+        let single = &SITES[..6];
+        let leas: Vec<[u8; 4]> = single.iter().map(|s| lea_of(&s.bytes[s.store..s.store + s.len]).unwrap()).collect();
         assert_eq!(leas[0], [0x48, 0x8d, 0x04, 0x31]); // lea rax, [rcx+rsi]
         assert_eq!(leas[1], [0x48, 0x8d, 0x04, 0x31]);
         assert_eq!(leas[2], [0x49, 0x8d, 0x04, 0x31]); // [r9+rsi]
         assert_eq!(leas[3], [0x4b, 0x8d, 0x04, 0x01]); // [r9+r8]
         assert_eq!(leas[4], [0x4a, 0x8d, 0x04, 0x07]); // [rdi+r8]
         assert_eq!(leas[5], [0x4b, 0x8d, 0x04, 0x02]); // [r10+r8]
-        // Each window: the store follows the record's load and is followed
-        // by a movzx and the cmp that sets the flags.
-        for s in &SITES {
+        // Each single-slot window: the store follows the record's load and is
+        // followed by a movzx and the cmp that sets the flags.
+        for s in single {
             let after = &s.bytes[s.store + s.len..];
             let movzx = if after[0] == 0x0f { 0 } else { 1 };
             assert_eq!(&after[movzx..movzx + 2], &[0x0f, 0xb6]);
@@ -228,7 +257,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         // mov to, from (64 bits)
         let mov = |to: u8, from: u8| [0x48 | (from >> 3) << 2 | (to >> 3), 0x89, 0xc0 | (from & 7) << 3 | (to & 7)];
-        for site in &SITES {
+        for site in &SITES[..6] {
             let store = &site.bytes[site.store..site.store + site.len];
             let lea = lea_of(store).unwrap();
             let base = lea[3] & 7 | (lea[0] & 1) << 3;

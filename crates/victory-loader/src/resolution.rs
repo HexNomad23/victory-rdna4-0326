@@ -223,12 +223,34 @@ pub fn own_scale_code(scale: f32) -> Vec<u8> {
     c
 }
 
-/// What goes at [`FFX_SCALE`] for `scale`: both loads read `scale`, written
-/// into the padding at +0x64.
+/// AMD SDK `FFX_UPSCALE_QUALITY_MODE` matching a render `scale`
+/// (0 = Native AA, 1 = Quality, 2 = Balanced, 3 = Performance).
+pub fn ffx_quality_mode(scale: f32) -> u8 {
+    if scale >= 0.95 {
+        0
+    } else if scale >= 0.63 {
+        1
+    } else if scale >= 0.55 {
+        2
+    } else {
+        3
+    }
+}
+
+/// What goes at [`FFX_SCALE`] for `scale`: sets the SDK quality mode in
+/// `[r14+0x90]` (so jitter phase count and mip bias match the actual render
+/// scale instead of staying at Series X's Native AA mode 0) and points both
+/// scale loads at `scale`, written into the padding at +0x64.
 pub fn ffx_scale_code(scale: f32) -> Vec<u8> {
+    const MODE_SITE: usize = 0x1a;
     const LOADS: [usize; 2] = [0x28, 0x32];
     const SLOT: usize = 0x64;
     let mut c = FFX_SCALE.bytes.to_vec();
+    let mode = ffx_quality_mode(scale);
+    // mov eax, mode ; mov [r14+0x90], eax ; jmp +0x0a (same 14 bytes as fsr_4k.rs)
+    c[MODE_SITE..MODE_SITE + 14].copy_from_slice(&[
+        0xb8, mode, 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a,
+    ]);
     c[SLOT..SLOT + 4].copy_from_slice(&scale.to_le_bytes());
     for l in LOADS {
         c[l + 4..l + 8].copy_from_slice(&((SLOT - (l + 8)) as i32).to_le_bytes());
@@ -392,15 +414,20 @@ mod tests {
         assert_eq!(OWN_SCALE.bytes[6..], (2.0f32 / 3.0).to_le_bytes());
         let ffx = ffx_scale_code(0.75);
         assert_eq!(ffx.len(), FFX_SCALE.bytes.len());
+        assert_eq!(ffx[0x1a..0x28], [0xb8, 1, 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a]);
+        assert_eq!(ffx_quality_mode(1.0), 0);
+        assert_eq!(ffx_quality_mode(0.67), 1);
+        assert_eq!(ffx_quality_mode(0.59), 2);
+        assert_eq!(ffx_quality_mode(0.50), 3);
         assert_eq!(ffx[0x64..0x68], 0.75f32.to_le_bytes());
         for at in [0x28, 0x32] {
             assert_eq!(ffx[at..at + 4], [0xc5, 0xfa, 0x10, 0x05], "vmovss xmm0, [rip+d]");
             let disp = i32::from_le_bytes(ffx[at + 4..at + 8].try_into().unwrap());
             assert_eq!(at as i32 + 8 + disp, 0x64);
         }
-        // Only the two displacements and the padding change.
+        // Only the quality-mode block, the two displacements, and the padding change.
         let changed: Vec<usize> = (0..ffx.len()).filter(|&i| ffx[i] != FFX_SCALE.bytes[i]).collect();
-        assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x36..0x3a).contains(&i) || (0x64..0x68).contains(&i)));
+        assert!(changed.iter().all(|&i| (0x1a..0x28).contains(&i) || (0x2c..0x30).contains(&i) || (0x36..0x3a).contains(&i) || (0x64..0x68).contains(&i)));
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
         assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
     }

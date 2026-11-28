@@ -55,7 +55,7 @@
 //!   require SM 6.6 atomic support on typed and descriptor-heap resources.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
-//! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
+//! at pipeline creation â†’ [`HostShader`]), [`emit`] (the same with the
 //! earlier stages already run). The root constants of each stage must
 //! cover [`HostShader::user_data_dwords`]. Stability: these types and the
 //! binding scheme are what pipeline creation builds on; changes are
@@ -330,6 +330,27 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// Per-binding UAV write summary computed from the shader's GFX10 stores and
+/// atomics. Allows the host runtime to skip GPU->CPU readbacks and dirty marks
+/// on UAV descriptors that a shader only reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WrittenUavs {
+    /// Fixed table descriptors `(root_slot, table_offset_dwords)` written by a
+    /// store or atomic (sorted & deduplicated).
+    pub table: Vec<(u8, u32)>,
+    /// Root table slots written through a dynamic descriptor offset within the
+    /// table (sorted & deduplicated; any UAV in these tables is treated as written).
+    pub dynamic_tables: Vec<u8>,
+    /// Root descriptor slots written by a store or atomic (sorted & deduplicated).
+    pub root: Vec<u8>,
+    /// True if any buffer store/atomic targets a heap-picked or statically
+    /// unresolved descriptor (conservatively marks all buffer UAVs written).
+    pub dynamic_buffer: bool,
+    /// True if any image store/atomic targets a heap-picked or statically
+    /// unresolved descriptor (conservatively marks all texture UAVs written).
+    pub dynamic_image: bool,
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -369,6 +390,8 @@ pub struct HostShader {
     /// descriptor picked at run time keeps the float path (its slot, and so
     /// its format, is known only then).
     pub half_views: Vec<(u8, u32)>,
+    /// Which UAV descriptors this shader actually writes via stores or atomics.
+    pub written_uavs: WrittenUavs,
 }
 
 impl HostShader {
@@ -843,6 +866,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
+        written_uavs: l.written_uavs,
     };
     Ok((shader, wave_size))
 }
@@ -1714,6 +1738,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            written_uavs: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1727,6 +1752,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                written_uavs: Default::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2337,6 +2363,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            written_uavs: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2473,6 +2500,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                written_uavs: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2621,6 +2649,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
+                written_uavs: l.written_uavs,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3038,6 +3067,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            written_uavs: Default::default(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -3296,6 +3326,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            written_uavs: Default::default(),
         };
         validate(&vs);
 

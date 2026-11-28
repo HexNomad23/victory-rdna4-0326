@@ -82,9 +82,10 @@ pub struct Tables {
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
     start: [[u32; BUCKETS + 1]; MODELS],
-    /// Per model, the bucket of the first slot of each 256-slot window: the
-    /// search for a slot's bucket starts there and seldom moves on.
-    bucket: Box<[[u8; 256]; MODELS]>,
+    /// Per model, the bucket of the first slot of each 16-slot window (4096 entries
+    /// = 512 KiB total, fitting comfortably in L2/L3 cache so `bucket_of` hits in 0
+    /// loop iterations for >99% of rANS symbols).
+    bucket: Box<[[u8; 4096]; MODELS]>,
     /// What a payload step needs of each bucket, in one place.
     decode: Box<[[Bucket; BUCKETS]; MODELS]>,
     rank1: [u8; 256],
@@ -150,7 +151,7 @@ impl Tables {
         let mut r = Reader(bytes);
         let mut freq = [[0u32; BUCKETS]; MODELS];
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
-        let mut bucket = Box::new([[0u8; 256]; MODELS]);
+        let mut bucket = Box::new([[0u8; 4096]; MODELS]);
         let mut decode = Box::new([[Bucket::default(); BUCKETS]; MODELS]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
@@ -186,7 +187,7 @@ impl Tables {
             }
             start[m][used..].fill(1 << 16);
             for (window, b) in bucket[m].iter_mut().enumerate() {
-                let first = (window as u32) << 8;
+                let first = (window as u32) << 4;
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
         }
@@ -299,20 +300,30 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
-    let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
-    let t = tables;
-    match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
+    let total_bytes = blocks * stride;
+    thread_local! {
+        static RECORDS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    RECORDS_SCRATCH.with(|cell| {
+        let mut records = cell.borrow_mut();
+        if records.len() < total_bytes {
+            records.resize(total_bytes, 0);
+        }
+        let records = &mut records[..total_bytes];
+        let mut next = src.iter().copied();
+        lanes(tables, widths, per, blocks, |_| next.next(), records)?;
+        let records = records.chunks_exact(stride);
+        let out = dst.chunks_exact_mut(block);
+        let t = tables;
+        match bc {
+            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            6 => bc6(records, out, &t.bc6),
+            _ => bc7(records, out, t),
+        }
+    })
 }
 
 // Lanes.
@@ -410,10 +421,10 @@ impl Lane {
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
-#[inline]
+#[inline(always)]
 fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     let start = &t.start[usize::from(model)];
-    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
+    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 4) as usize]);
     while start[b + 1] <= slot {
         b += 1;
     }

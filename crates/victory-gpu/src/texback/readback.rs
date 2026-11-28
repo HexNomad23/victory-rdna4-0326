@@ -6,21 +6,21 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use crate::host::Host;
 
-const MAX_IDLE_BYTES: u64 = 16 << 20;
-const MAX_IDLE_BUFFERS: usize = 64;
+const MAX_IDLE_BYTES: u64 = 32 << 20;
+const MAX_IDLE_BUFFERS: usize = 128;
 
 static IDLE: Mutex<Pool> = Mutex::new(Pool {
     buffers: Vec::new(),
     bytes: 0,
 });
 
-pub(super) struct Readback {
-    pub(super) resource: ID3D12Resource,
+pub(crate) struct Readback {
+    pub(crate) resource: ID3D12Resource,
     bytes: u64,
 }
 
 impl Readback {
-    pub(super) fn acquire(host: &Host, size: u64) -> Option<Self> {
+    pub(crate) fn acquire(host: &Host, size: u64) -> Option<Self> {
         let alignment = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
         let bytes = size.max(1).checked_next_multiple_of(alignment)?;
         if bytes <= MAX_IDLE_BYTES {
@@ -34,11 +34,19 @@ impl Readback {
     }
 
     /// Return the buffer only after its command list has finished and reset.
-    pub(super) fn recycle(self) {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.buffers.len() < MAX_IDLE_BUFFERS && self.bytes <= MAX_IDLE_BYTES - idle.bytes {
-            idle.bytes += self.bytes;
-            idle.buffers.push(self);
+    pub(crate) fn recycle(self) {
+        let overflow = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.buffers.len() < MAX_IDLE_BUFFERS && self.bytes <= MAX_IDLE_BYTES - idle.bytes {
+                idle.bytes += self.bytes;
+                idle.buffers.push(self);
+                None
+            } else {
+                Some(self)
+            }
+        };
+        if let Some(overflow) = overflow {
+            crate::host::drop_async(overflow);
         }
     }
 }

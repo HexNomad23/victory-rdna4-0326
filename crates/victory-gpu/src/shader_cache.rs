@@ -24,10 +24,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, StaticSampler, UserData, WrittenUavs};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -374,6 +374,17 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    word(&mut out, s.written_uavs.table.len() as u32);
+    for &(slot, dword) in &s.written_uavs.table {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
+    word(&mut out, s.written_uavs.dynamic_tables.len() as u32);
+    out.extend(&s.written_uavs.dynamic_tables);
+    word(&mut out, s.written_uavs.root.len() as u32);
+    out.extend(&s.written_uavs.root);
+    let flags = u32::from(s.written_uavs.dynamic_buffer) | (u32::from(s.written_uavs.dynamic_image) << 1);
+    word(&mut out, flags);
     out
 }
 
@@ -449,6 +460,21 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut w_table = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        w_table.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let w_dynamic_tables = r.list()?;
+    let w_root = r.list()?;
+    let w_flags = r.word()?;
+    let written_uavs = WrittenUavs {
+        table: w_table,
+        dynamic_tables: w_dynamic_tables,
+        root: w_root,
+        dynamic_buffer: w_flags & 1 != 0,
+        dynamic_image: w_flags & 2 != 0,
+    };
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -461,6 +487,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_uavs,
         root_indexed_views,
         half_views,
+        written_uavs,
         },
         made_by,
     ))
@@ -498,6 +525,13 @@ mod tests {
                 shift: 5,
             }],
             half_views: vec![(0, 8), (4, 0)],
+            written_uavs: WrittenUavs {
+                table: vec![(1, 16)],
+                dynamic_tables: vec![2],
+                root: vec![1],
+                dynamic_buffer: false,
+                dynamic_image: true,
+            },
         }
     }
 

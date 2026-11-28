@@ -377,7 +377,12 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            let env = if records {
+                std::env::var("VICTORY_RECORD_THREADS").ok().or_else(|| std::env::var("VICTORY_VIEW_THREADS").ok())
+            } else {
+                std::env::var("VICTORY_VIEW_THREADS").ok()
+            };
+            let threads = env.and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
@@ -514,6 +519,23 @@ pub(crate) struct Notes {
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// Local counter batch flushed once per job to avoid cross-core atomic
+    /// bouncing across `victory-land` threads.
+    pieces: u64,
+    beside_cnt: u64,
+    direct_cnt: u64,
+    new_pieces: u64,
+    pages_cnt: u64,
+    new_pages: u64,
+    blocks_cnt: u64,
+    dwords_cnt: u64,
+    missing_cnt: u64,
+    put_pieces: u64,
+    put_bytes: u64,
+    /// Last contiguous `(title_lo, title_hi, beside_lo)` span cached while the
+    /// job holds `title_memory_reading_now()` (cleared on `flush` or when
+    /// `watch::changes()` advances).
+    beside_cache: Option<(usize, usize, usize, u64)>,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -547,23 +569,59 @@ static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
+        if self.pieces > 0 {
+            count(stat::PIECES, self.pieces);
+            count(stat::BESIDE, self.beside_cnt);
+            count(stat::DIRECT, self.direct_cnt);
+            count(stat::NEW_PIECES, self.new_pieces);
+            count(stat::PAGES, self.pages_cnt);
+            count(stat::NEW_PAGES, self.new_pages);
+            count(stat::NEW_BLOCKS, self.blocks_cnt);
+            count(stat::DWORDS, self.dwords_cnt);
+            count(stat::MISSING, self.missing_cnt);
+            if self.put_pieces > 0 {
+                crate::shadow::PUT[0].fetch_add(self.put_pieces, Ordering::Relaxed);
+                crate::shadow::PUT[2].fetch_add(self.put_bytes, Ordering::Relaxed);
+            }
+            self.pieces = 0;
+            self.beside_cnt = 0;
+            self.direct_cnt = 0;
+            self.new_pieces = 0;
+            self.pages_cnt = 0;
+            self.new_pages = 0;
+            self.blocks_cnt = 0;
+            self.dwords_cnt = 0;
+            self.missing_cnt = 0;
+            self.put_pieces = 0;
+            self.put_bytes = 0;
+        }
         if self.pages.is_empty() {
             return;
         }
         let noting = std::time::Instant::now();
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-        if taken() {
+        if taken() && !self.landed.is_empty() {
+            self.landed.sort_unstable_by_key(|l| l.0);
+            let mut taken_ok = 0u64;
             for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
+                let start = self.landed.partition_point(|l| l.0 < block);
+                let mut end = start;
+                while end < self.landed.len() && self.landed[end].0 == block {
+                    end += 1;
+                }
+                if start == end {
                     continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
+                }
+                let copy = self.landed[start].1;
+                if !copy.is_null() && self.landed[start + 1..end].iter().all(|l| l.1 == copy) {
                     // SAFETY: the job holds its copies until this is done.
                     let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    taken_ok += u64::from(copy.landed(block, before, now));
                 }
+            }
+            if taken_ok > 0 {
+                TAKEN[1].fetch_add(taken_ok, Ordering::Relaxed);
             }
         }
         self.pages.clear();
@@ -617,9 +675,28 @@ unsafe fn piece_at(
     // a change is under way, what the record of the views says now does
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
-    count(stat::PIECES, 1);
-    count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
+    let beside = if reading.is_some() || beside && anytime() {
+        let gen_now = crate::watch::changes();
+        let hit = notes.beside_cache.and_then(|(lo, hi, b_lo, g)| {
+            (g == gen_now && title >= lo && title.saturating_add(end) <= hi).then(|| b_lo + (title - lo))
+        });
+        if hit.is_some() {
+            hit
+        } else if let Some((lo, hi, b_lo)) = crate::inplace::beside_span(title, end) {
+            notes.beside_cache = Some((lo, hi, b_lo, gen_now));
+            Some(b_lo + (title - lo))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    notes.pieces += 1;
+    if beside.is_some() {
+        notes.beside_cnt += 1;
+    } else {
+        notes.direct_cnt += 1;
+    }
     // The pages that differ, before any is written: none, and the guard
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
@@ -697,14 +774,16 @@ unsafe fn piece_at(
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
     }
-    count(stat::NEW_PIECES, u64::from(new_pages > 0));
-    count(stat::PAGES, pages);
-    count(stat::NEW_PAGES, new_pages);
-    count(stat::NEW_BLOCKS, blocks);
-    count(stat::DWORDS, dwords);
-    count(stat::MISSING, missing);
-    crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
-    crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    notes.new_pieces += u64::from(new_pages > 0);
+    notes.pages_cnt += pages;
+    notes.new_pages += new_pages;
+    notes.blocks_cnt += blocks;
+    notes.dwords_cnt += dwords;
+    notes.missing_cnt += missing;
+    if dwords > 0 {
+        notes.put_pieces += 1;
+        notes.put_bytes += dwords * 4;
+    }
     dwords * 4
 }
 

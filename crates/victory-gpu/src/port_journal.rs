@@ -78,7 +78,7 @@ static PREP_FLOOR: AtomicU64 = AtomicU64::new(0);
 /// for a round begun after now. (Whether the switch is on or not: it may
 /// change in an A/B run.)
 pub(crate) fn prep_wrote() {
-    PREP_FLOOR.fetch_max(crate::descriptor::round_mark(), Relaxed);
+    PREP_FLOOR.fetch_max(crate::descriptor::round_after_now(), Relaxed);
     STATS[PREP_WRITES].fetch_add(1, Relaxed);
 }
 

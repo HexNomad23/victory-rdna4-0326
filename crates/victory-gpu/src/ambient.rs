@@ -175,9 +175,9 @@ fn frame_ms(role: Role) -> f32 {
     }
     let last = LAST.swap(now, Relaxed);
     let dt = match now.saturating_sub(last) {
-        0 => 1.0,
-        dt if last == 0 || dt > 1000 => 33.0,
-        dt => dt as f32,
+        0 => 16.667,
+        dt if last == 0 || dt > 1000 => 33.333,
+        dt => (dt as f32).clamp(8.0, 66.0),
     };
     DT.store(dt.to_bits(), Relaxed);
     dt
@@ -247,13 +247,21 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared float3 mean_sum[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
+[numthreads(64, 1, 1)]
+void mean(uint gi : SV_GroupIndex) {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    for (uint i = gi; i < CELLS; i += 64u) sum += cells[i].rgb;
+    mean_sum[gi] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (gi < stride) mean_sum[gi] += mean_sum[gi + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi != 0u) return;
     float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
+    float3 now = mean_sum[0] / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
     // followed at once, as a new room is.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
@@ -276,35 +284,50 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 s_pos[64];
+groupshared float3 s_col[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    bool valid = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0, 0, 1);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2_q = 0.25 * r2;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64u) {
+        s_pos[gi] = cells[CELLS + 1u + base + gi];
+        s_col[gi] = cells[base + gi].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            [unroll(4)]
+            for (uint k = 0; k < 64u; k++) {
+                float4 c = s_pos[k];
+                float3 L = s_col[k];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 dir = d * rsqrt(dd + r2_q);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!valid) return;
     whole = max(whole, 1e-6);
-    light /= whole;
-    toward /= whole;
+    float inv_whole = 1.0 / whole;
+    light *= inv_whole;
+    toward *= inv_whole;
     uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    points[at0] = float4(red * inv_whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
 }
 #endif
 
@@ -325,8 +348,14 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+    if (any(isnan(c) || isinf(c))) {
+        scattered[at] = 0.0;
+        return;
+    }
+    c = max(c, 0.0);
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
+    else scattered[at] = c;
 }
 #endif
 
@@ -362,15 +391,33 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+        static const float2 DISK[12] = {
+            float2( 0.204124,  0.000000),
+            float2(-0.260731,  0.238793),
+            float2( 0.039897, -0.454695),
+            float2( 0.340120,  0.419421),
+            float2(-0.606198, -0.087021),
+            float2( 0.562483, -0.376902),
+            float2(-0.219423,  0.702446),
+            float2(-0.289983, -0.735469),
+            float2( 0.720477,  0.435022),
+            float2(-0.880625,  0.127700),
+            float2( 0.678950, -0.643526),
+            float2(-0.181131,  0.962152)
+        };
+        float sn, cs;
+        sincos(noise * 6.2831853, sn, cs);
+        float inv_r2 = 1.0 / (radius * radius);
         float sum = 0.0;
         const int N = 12;
+        [unroll]
         for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+            float2 d0 = DISK[i];
+            float2 o = float2(d0.x * cs - d0.y * sn, d0.x * sn + d0.y * cs) * px;
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
@@ -402,9 +449,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    if (any(isnan(found) || isinf(found))) found = cells[CELLS].rgb * level * open;
     float3 was = unpack(light[p]);
-    // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // Filter NaN/Inf and smoothly attenuate extreme magenta garbage probes
+    // left by uninitialized/corrupted memory on AMD (no hard threshold snap).
+    if (any(isnan(was) || isinf(was))) was = 0.0;
+    float rb_min = min(was.r, was.b);
+    float rb_max = max(was.r, was.b);
+    if (rb_max > 0.02 && rb_min > 1e-5) {
+        float ratio = was.g / rb_min;
+        float keep_w = smoothstep(0.15, 0.45, ratio);
+        was *= keep_w;
+    }
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -516,6 +572,21 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
+fn uav_for(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed COM pointer, never released through this barrier.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    };
+    // SAFETY: an open list and live resource.
+    unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -569,8 +640,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     words[6] = views.size[0];
     words[7] = views.size[1];
+    static MOST: OnceLock<f32> = OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(4.0)
+    });
     words[8] = follow(role).to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most.to_bits();
     words[10] = air().to_bits();
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
@@ -589,24 +668,33 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
-            l.SetPipelineState(pso);
-            l.Dispatch(x, y, z);
-            uav_barrier(l);
-        };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                l.SetPipelineState(&pass.keep);
+                l.Dispatch(8, 9, 1);
+                uav_for(l, &pass.cells);
+                l.SetPipelineState(&pass.mean);
+                l.Dispatch(1, 1, 1);
+                uav_for(l, &pass.cells);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => {
+                l.SetPipelineState(&pass.air);
+                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                uav_barrier(l);
+            }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    l.SetPipelineState(&pass.place);
+                    l.Dispatch(8, 9, 1);
+                    uav_for(l, &pass.cells);
+                    l.SetPipelineState(&pass.gather);
+                    l.Dispatch(20, 12, 1);
+                    uav_for(l, &pass.points);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                l.SetPipelineState(&pass.raise);
+                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                uav_barrier(l);
             }
         }
     }

@@ -62,6 +62,8 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::written_uavs`].
+    pub written_uavs: super::WrittenUavs,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -1819,8 +1821,10 @@ impl<'a> Lower<'a> {
         s.outputs = x.outputs.clone();
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
+            matches!(
+                i.fields,
+                Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+            ) && (i.name().contains("store") || i.name().contains("atomic"))
         });
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
@@ -1960,7 +1964,7 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes || (one_wave || (wave == 64 && host_max_wave() >= 64)) && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
         }
@@ -2870,6 +2874,25 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
+        let written_uavs = self.find_written_uavs();
+        // Official GDKX `DB_SHADER_CONTROL` bit 12 (`DEPTH_BEFORE_SHADER = 0x1000`)
+        // maps to HLSL `[earlydepthstencil]` ONLY when the PS does not export
+        // depth/stencil/coverage, has no kill/exec-on-fail/noop bits (`0x7c7`),
+        // and emitted zero `dx.op.discard` calls (including loop-abort discards).
+        if let StageIo::Ps {
+            db_shader_control, ..
+        } = self.x.native.io
+            && (db_shader_control & 0x1000) != 0
+            && (db_shader_control & 0x7c7) == 0
+            && !self
+                .s
+                .outputs
+                .iter()
+                .any(|o| matches!(o.kind, 14 | 15 | 17 | 18 | 19 | 20))
+            && !self.s.m.has_func("dx.op.discard")
+        {
+            self.s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         Ok(Lowered {
@@ -2879,6 +2902,7 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views,
+            written_uavs,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -3415,20 +3439,135 @@ impl<'a> Lower<'a> {
 
     /// See [`Lower::coherent`].
     fn find_coherent(&mut self) {
-        let found: Vec<_> = self
-            .x
-            .res
-            .descriptors
-            .iter()
-            .filter(|d| {
-                let i = &self.x.p.blocks[d.site.0].insts[d.site.1];
-                matches!(&i.fields, Fields::Buffer { cache, .. } if cache.glc)
-                    && i.name().starts_with("buffer_load_dword")
-                    && self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav)
-            })
-            .filter_map(|d| self.entry(&d.source))
-            .collect();
+        let mut found = Vec::new();
+        let mut root_coherent = Vec::new();
+        for d in &self.x.res.descriptors {
+            let i = &self.x.p.blocks[d.site.0].insts[d.site.1];
+            let coherent = match &i.fields {
+                Fields::Buffer { cache, .. } | Fields::Image { cache, .. } => cache.glc || cache.dlc,
+                _ => false,
+            };
+            if !coherent {
+                continue;
+            }
+            let name = i.name();
+            let is_write = name.contains("store") || name.contains("atomic");
+            if !is_write && !self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav) {
+                continue;
+            }
+            if let Some(e) = self.entry(&d.source) {
+                found.push(e);
+            }
+            for leaf in d.source.leaves() {
+                if let Source::Built { address, .. } = leaf
+                    && let Some(rp) = self.x.native.layout.get(address.param)
+                    && rp.root == RootType::Descriptor
+                    && !root_coherent.contains(&rp.slot)
+                {
+                    root_coherent.push(rp.slot);
+                }
+            }
+        }
         self.coherent.extend(found);
+        for slot in root_coherent {
+            if !self.s.coherent_root_uavs.contains(&slot) {
+                self.s.coherent_root_uavs.push(slot);
+            }
+        }
+    }
+
+    /// Computes which UAV bindings this shader writes via stores or atomics so
+    /// the host can skip GPU->CPU readbacks and dirty marks on read-only UAVs.
+    fn find_written_uavs(&self) -> super::WrittenUavs {
+        let mut out = super::WrittenUavs::default();
+        for (b, block) in self.x.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let name = inst.name();
+                let is_write = name.contains("store") || name.contains("atomic");
+                if !is_write {
+                    continue;
+                }
+                let is_image = match &inst.fields {
+                    Fields::Buffer { .. } => false,
+                    Fields::Image { .. } => true,
+                    Fields::Smem { .. } if !name.contains("scratch") => false,
+                    Fields::Flat { .. } => {
+                        // Flat global stores/atomics can write through buffer
+                        // addresses extracted from descriptors (`view_address`).
+                        out.dynamic_buffer = true;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let mark_dynamic = |out: &mut super::WrittenUavs| {
+                    if is_image {
+                        out.dynamic_image = true;
+                    } else {
+                        out.dynamic_buffer = true;
+                    }
+                };
+                let Some(src) = self.descriptors.get(&((b, i), false)).copied() else {
+                    mark_dynamic(&mut out);
+                    continue;
+                };
+                let leaves = src.leaves();
+                if leaves.is_empty() {
+                    mark_dynamic(&mut out);
+                    continue;
+                }
+                for leaf in leaves {
+                    // Resolve through `used_kind` on EVERY leaf (not just `src`,
+                    // which only inspects the first arm of `Phi`/`Select`/`Lanes`,
+                    // and maps array element offsets back to `u.table_offset_dwords`).
+                    if let Some(u) = self.used_kind(leaf) {
+                        match u.root {
+                            RootType::Table => out.table.push((u.slot, u.table_offset_dwords)),
+                            RootType::Descriptor => out.root.push(u.slot),
+                            _ => {}
+                        }
+                    }
+                    match leaf {
+                        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                            if let Some(a) = self.scalar.get(load)
+                                && let Some(rp) = self.x.native.layout.get(a.param)
+                            {
+                                match rp.root {
+                                    RootType::Table => {
+                                        if a.dynamic.is_some()
+                                            || matches!(leaf, Source::Fetched { .. })
+                                        {
+                                            out.dynamic_tables.push(rp.slot);
+                                        } else {
+                                            out.table.push((rp.slot, a.offset / 4 + u32::from(*first)));
+                                        }
+                                    }
+                                    _ => mark_dynamic(&mut out),
+                                }
+                            } else {
+                                mark_dynamic(&mut out);
+                            }
+                        }
+                        Source::Built { address, .. } => {
+                            if let Some(rp) = self.x.native.layout.get(address.param)
+                                && rp.root == RootType::Descriptor
+                            {
+                                out.root.push(rp.slot);
+                            } else {
+                                mark_dynamic(&mut out);
+                            }
+                        }
+                        _ => mark_dynamic(&mut out),
+                    }
+                }
+            }
+        }
+        out.table.sort_unstable();
+        out.table.dedup();
+        out.dynamic_tables.sort_unstable();
+        out.dynamic_tables.dedup();
+        out.root.sort_unstable();
+        out.root.dedup();
+        out
     }
 
     /// The kind of a view no instruction uses (in this program, or through
@@ -3586,7 +3725,7 @@ impl<'a> Lower<'a> {
     /// another block.
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, coherent: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3658,8 +3797,9 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        // refit climbs from children to parents), and any `glc`/`dlc` global
+        // access requires globally coherent memory visibility.
+        let coherent = if coherent || crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
@@ -3717,7 +3857,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
+        let (h, byte) = self.memory(sum, hi, guard, store, false);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -3767,7 +3907,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let (h, byte) = self.memory(lo, hi, guard, false, cache.glc || cache.dlc);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -3789,7 +3929,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let (h, byte) = self.memory(lo, hi, guard, true, cache.glc || cache.dlc);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -3816,7 +3956,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte) = self.memory(lo, hi, guard, true, true);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -3918,6 +4058,7 @@ impl<'a> Lower<'a> {
             base: Operand::Scalar { code: base, .. },
             offset,
             soffset,
+            cache,
             ..
         } = inst.fields
         else {
@@ -3951,7 +4092,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
+            let (h, byte) = self.memory(lo, hi, None, false, cache.glc || cache.dlc);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -4394,6 +4535,14 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
+        // Fast hardware DXIL `Ubfe` (51) / `Ibfe` (52) for constant widths < 32
+        // (100% bit-exact with GFX10 `v_bfe_u32/i32`; widths >= 32 fall through
+        // to the full shift/mask sequence because DXIL masks width to 5 bits).
+        if self.s.m.int_k(width).is_some_and(|(_, w)| w < 32) {
+            let i32t = self.s.t.i32;
+            let op = if signed { 52 } else { 51 };
+            return self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, op, &[width, off, a]);
+        }
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -6010,7 +6159,11 @@ impl<'a> Lower<'a> {
     }
 
     /// Writes to buffers made before are seen, by every group, before those made after.
+    /// DXIL 1.6 `dx.op.barrier` is only valid in compute and mesh stages.
     fn memory_fence(&mut self) {
+        if self.s.threads.is_none() && self.s.mesh.is_none() {
+            return;
+        }
         let (mode, void) = (self.s.m.i32(2), self.s.t.void);
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
@@ -6721,6 +6874,7 @@ impl<'a> Lower<'a> {
             data,
             offset,
             soffset,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -6728,6 +6882,12 @@ impl<'a> Lower<'a> {
         };
         self.root_copy = None;
         let name = inst.name();
+        if matches!(name, "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb") {
+            if self.writes_uavs {
+                self.memory_fence();
+            }
+            return Ok(());
+        }
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }
@@ -6852,7 +7012,24 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+        if matches!(
+            kind,
+            Some(u) if matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
+        ) {
+            let uav = matches!(kind, Some(u) if u.kind == ResourceType::Uav);
+            let u_bits = if uav {
+                0x1000
+                    | if cache.glc
+                        || cache.dlc
+                        || self.entry(src).is_some_and(|e| self.coherent.contains(&e))
+                    {
+                        0x4000
+                    } else {
+                        0
+                    }
+            } else {
+                0
+            };
             // The size in a structure's header (its second dword), which a
             // copy of it loops over.
             let size = *offset == 4
@@ -6867,7 +7044,7 @@ impl<'a> Lower<'a> {
                     root = true;
                     h
                 }
-                None => self.handle(site, src, false, (11, 0))?,
+                None => self.handle(site, src, false, (11 | u_bits, 0))?,
             };
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
@@ -7993,10 +8170,10 @@ impl<'a> Lower<'a> {
                         Ok(self.s.root_srv_handle(rp.slot))
                     }
                     // A root UAV: a raw buffer whether the access reads
-                    // (11) or writes (11 with the UAV bit). Indexed
-                    // accesses reach here as raw ones at index times the
+                    // (11) or writes (11 with the UAV bit, optionally globally coherent).
+                    // Indexed accesses reach here as raw ones at index times the
                     // entry's stride (`buffer`).
-                    (RootType::Descriptor, Some(ResourceType::Uav), 11 | 0x100b) => {
+                    (RootType::Descriptor, Some(ResourceType::Uav), 11 | 0x100b | 0x500b) => {
                         Ok(self.s.root_uav_handle(rp.slot))
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 0x100b) => {
@@ -11469,6 +11646,7 @@ impl<'a> Lower<'a> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -11531,6 +11709,7 @@ impl<'a> Lower<'a> {
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
         let uav = store
+            || name.starts_with("image_atomic_")
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
@@ -11540,7 +11719,16 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::ROVS;
         }
         let rov = if ordered { 0x2000 } else { 0 };
-        let props = (kind | if uav { 0x1000 } else { 0 } | rov, 0x409);
+        let coh = if uav
+            && (cache.glc
+                || cache.dlc
+                || self.entry(src).is_some_and(|e| self.coherent.contains(&e)))
+        {
+            0x4000
+        } else {
+            0
+        };
+        let props = (kind | if uav { 0x1000 } else { 0 } | rov | coh, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -11598,7 +11786,7 @@ impl<'a> Lower<'a> {
             } else {
                 original
             };
-            let h = self.handle(site, src, false, (kind | 0x1000 | rov, component))?;
+            let h = self.handle(site, src, false, (kind | 0x1000 | rov | coh, component))?;
             let mut args = vec![h];
             let (intrinsic, opcode) = if compare {
                 let comparand = if wide {
@@ -11672,7 +11860,7 @@ impl<'a> Lower<'a> {
                 if *d16 && !self.s.m.int_k(x).is_some_and(|(_, k)| k < 0x8000) {
                     return Err("a 16-bit image store of one channel");
                 }
-                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x105))?;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov | coh, 0x105))?;
                 let at = self.begin_guarded(guard);
                 // All four channels are written (the validator wants them
                 // all): the view has the first alone.
@@ -12321,6 +12509,7 @@ impl<'a> Lower<'a> {
             format,
             lds,
             tfe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -12328,7 +12517,10 @@ impl<'a> Lower<'a> {
         };
         let name = inst.name();
         if name == "buffer_gl0_inv" || name == "buffer_gl1_inv" {
-            // The host has no console buffer cache to invalidate.
+            // Translate GFX10 GL0/GL1 cache invalidation to a DXIL global UAV
+            // memory fence (`dx.op.barrier(80, mode = 2)`) so subsequent reads
+            // observe coherent writes across waves/workgroups.
+            self.memory_fence();
             return Ok(());
         }
         if *lds || *tfe {
@@ -12513,7 +12705,11 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let mut u = if uav { 0x1000 } else { 0 };
-        if uav && !typed && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
+        if uav
+            && (cache.glc
+                || cache.dlc
+                || self.entry(src).is_some_and(|e| self.coherent.contains(&e)))
+        {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
@@ -13340,9 +13536,9 @@ impl<'a> Lower<'a> {
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
         let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            LOOP_LIMIT if self.s.pixel => 1 << 9,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 10,
+            LOOP_LIMIT => 1 << 13,
             named => named,
         };
         let limit = self.s.m.i32(limit);

@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::object::This;
 
 mod readback;
-use readback::Readback;
+pub(crate) use readback::Readback;
 
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
@@ -117,6 +117,9 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
+        // Hold `title_memory_reading()` across `title_texture` + `track` so a
+        // concurrent `xmem::unmap` -> `remapped()` cannot complete before the
+        // ticket is registered and leave a stale ticket pointing at reused RAM.
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
@@ -208,55 +211,113 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
-/// Once the list has run, tile its texels back into the same title allocation.
-pub(crate) fn land(back: &Back) {
+thread_local! {
+    /// Reusable buffer for batching CPU tiling in [`land_many`] without
+    /// allocating 256-512 KiB vectors hundreds of times per second.
+    static LAND_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tiles all `backs` lock-free into a thread-local scratch buffer, then takes
+/// `title_memory_reading()` and `TICKETS` once for the entire batch so
+/// `victory-relay` does not contend on the title-memory remapping RwLock for
+/// every individual water texture readback.
+pub(crate) fn land_many(backs: &[&Back]) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !back.ticket.valid.load(Ordering::Acquire) {
-        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-        if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
-        }
+    if backs.is_empty() {
         return;
     }
-    let (at, end) = back.range();
-    let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
-    }
-    let mut data = std::ptr::null_mut();
-    // SAFETY: our read-back buffer, written by the list that has run.
-    unsafe {
-        if back.buffer.resource.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
-        }
-    }
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * rows as usize * f.Depth as usize;
-        // SAFETY: the subresource's part of the mapped buffer.
-        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+    LAND_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        let mut ready: Vec<(usize, usize, usize, &Ticket)> = Vec::with_capacity(backs.len());
+        for &back in backs {
+            if !back.ticket.valid.load(Ordering::Acquire) {
+                let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+                if skipped.is_power_of_two() {
+                    tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+                }
+                continue;
+            }
+            let (at, end) = back.range();
+            let size = end - at;
+            let offset = scratch.len();
+            scratch.resize(offset + size, 0);
+            let tiled = &mut scratch[offset..offset + size];
+            // Keep title bytes the subresources do not cover (SEH-protected read, no
+            // mapping lock needed across buffer mapping and CPU tiling).
+            if !crate::host::read_into(at as *const u8, tiled) {
+                scratch.truncate(offset);
+                continue;
+            }
+            let mut data = std::ptr::null_mut();
+            // SAFETY: our read-back buffer, written by the list that has run.
+            unsafe {
+                if back.buffer.resource.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                    scratch.truncate(offset);
+                    continue;
+                }
+            }
+            let mut ok = true;
+            for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
+                let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+                let f = footprint.Footprint;
+                let pitch = f.RowPitch as usize;
+                let len = pitch * rows as usize * f.Depth as usize;
+                // SAFETY: the subresource's part of the mapped buffer.
+                let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
+                if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                    ok = false;
+                    break;
+                }
+            }
             // SAFETY: mapped above.
             unsafe { back.buffer.resource.Unmap(0, None) };
+            if ok {
+                ready.push((at, offset, size, &back.ticket));
+            } else {
+                scratch.truncate(offset);
+            }
+        }
+        if ready.is_empty() {
             return;
         }
-    }
-    // SAFETY: mapped above.
-    unsafe { back.buffer.resource.Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
-    }
+        let mut landed_sizes: Vec<usize> = Vec::with_capacity(ready.len());
+        // Hold `TICKETS` once for the entire batch without taking `MAPPING.read()`:
+        // every `xmem` unmap/change path calls `title_memory_unmapping -> texback::remapped`
+        // (acquiring `TICKETS`) strictly before `UnmapViewOfFile2`, so holding `TICKETS`
+        // prevents any concurrent unmap of a valid ticket's range while letting
+        // `victory-relay` run unblocked during unrelated `XMemMapPhysicalPages` streaming.
+        // Using `write_mapped_direct` avoids `again_after_change` -> `MAPPING.read()`,
+        // keeping the lock order strictly acyclic (`MAPPING -> TICKETS -> GUARDS`).
+        {
+            let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+            for &(at, offset, size, ticket) in &ready {
+                if !ticket.valid.load(Ordering::Acquire) {
+                    let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+                    if skipped.is_power_of_two() {
+                        tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+                    }
+                    continue;
+                }
+                crate::host::write_mapped_direct(at as *mut u8, scratch[offset..offset + size].as_ptr(), size);
+                landed_sizes.push(size);
+            }
+        }
+        for size in landed_sizes {
+            let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+            if copied == 1 || copied.is_multiple_of(128) {
+                tracing::info!(copied, bytes = size, "texture readback landed");
+            }
+        }
+        // Keep scratch bounded so an occasional huge batch doesn't pin RAM forever.
+        if scratch.capacity() > (8 << 20) {
+            scratch.clear();
+            scratch.shrink_to(2 << 20);
+        }
+    });
 }
 
 #[cfg(test)]

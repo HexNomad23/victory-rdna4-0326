@@ -50,7 +50,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // spares while the system is short of memory, and idle blocks let go now,
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    // `TEXTURES` lives in dedicated VRAM, not host commit, so size its spares
+    // by VRAM headroom and any WDDM shared-RAM spillover. On <= 18 GiB cards
+    // cap empty VRAM spares at 12 blocks (768 MiB, matching `VICTORY_RIPE_BLOCKS`)
+    // instead of 64 blocks (4 GiB) so driving never forces WDDM to spill VRAM
+    // into shared system RAM.
+    let mut limit = spares(memory, crate::host::keep_freed());
+    if let Some([budget, _, _, shared_used]) = memory {
+        if shared_used >= (9 << 30) {
+            limit = SPARE;
+        } else if budget >= (1 << 30) && budget <= (18 << 30) {
+            limit = limit.min(12);
+        }
+    }
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
@@ -60,9 +72,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
-            1
+            2
+        } else if crate::residency::limited_host_ram() {
+            4
         } else {
-            limit
+            limit.min(STAGING_KEPT)
         };
         pool.reclaim(tick, staging_limit, true);
     }
@@ -217,6 +231,61 @@ impl<B: Clone> Pool<B> {
     /// part was ever used before; `make` makes a block when none has room.
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
+    }
+
+    /// Non-blocking variant of [`Pool::take_ripe`]: attempts to cut a piece from
+    /// an already-allocated block without creating a new block under the pool
+    /// lock. Returns `(piece, need_ahead)` where `need_ahead` is true when fewer
+    /// than `ripe.ahead` empty blocks remain and a background pre-allocation
+    /// should top them up.
+    fn try_take_ripe(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> (Option<(Piece, B, bool, u64)>, bool) {
+        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+            return (None, false);
+        }
+        self.rested(now);
+        let mut found = None;
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            if let Some(block) = block
+                && ripe.is(block)
+                && let Some(start) = block.free.take(len, align)
+            {
+                found = Some((i, start));
+                break;
+            }
+        }
+        if found.is_none() && ripe.ahead > 0 {
+            let mut unripe: Vec<(u64, usize)> =
+                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            unripe.sort_unstable();
+            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        }
+        let Some((i, start)) = found else {
+            return (None, false);
+        };
+        let mut need_ahead = false;
+        if ripe.ahead > 0 {
+            if !ripe.is(self.blocks[i].as_ref().unwrap()) {
+                let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
+                }
+            }
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            need_ahead = empty < ripe.ahead && now >= self.retry_growth_at;
+        }
+        let block = self.blocks[i].as_mut().unwrap();
+        let again = start < block.used_to;
+        let block_made = block.made;
+        block.used_to = block.used_to.max(start + len);
+        (Some((Piece { block: i, start, len }, block.memory.clone(), again, block_made)), need_ahead)
+    }
+
+    fn can_grow(&self, now: u64) -> bool {
+        now >= self.retry_growth_at
+    }
+
+    fn note_growth_refused(&mut self, now: u64) {
+        self.retry_growth_at = now.saturating_add(500);
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
@@ -565,33 +634,41 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
 }
 
 /// Textures made in the last second ([`fresh`]), and when.
-static RECENT: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
+static RECENT: std::sync::RwLock<VecDeque<(usize, u64)>> = std::sync::RwLock::new(VecDeque::new());
+static RECENT_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `texture` was made in a block in the last second.
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
-    let raw = texture.as_raw() as usize;
     let since = now().saturating_sub(1000);
-    RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
+    if RECENT_LAST_MS.load(Ordering::Relaxed) < since {
+        return false;
+    }
+    let raw = texture.as_raw() as usize;
+    RECENT.read().unwrap_or_else(|e| e.into_inner()).iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
 }
 
-fn made_now(texture: &ID3D12Resource) {
+fn made_now(texture: &ID3D12Resource, block_made: u64) {
     let now = now();
     let raw = texture.as_raw() as usize;
     {
-        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut recent = RECENT.write().unwrap_or_else(|e| e.into_inner());
         while recent.front().is_some_and(|r| r.1 + 1000 < now) {
             recent.pop_front();
         }
         recent.push_back((raw, now));
+        RECENT_LAST_MS.store(now, Ordering::Relaxed);
     }
-    let begun = crate::host::submissions().0;
-    NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
-    let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    // `CreatePlacedResource` inside an already-ripe 64 MiB `ID3D12Heap`
+    // (`block_made <= finished`) does not allocate or remap GPU page tables;
+    // only textures placed inside an unripe heap block (`block_made > finished`)
+    // need `UNSEEN` holding so older in-flight submissions never page-fault.
     let finished = crate::host::submissions().1;
-    // Those every submission begun before them has left behind are no
-    // one's concern any more (and a raw pointer may come again).
-    unseen.retain(|_, b| *b > finished);
-    unseen.insert(raw, begun);
+    if block_made > finished {
+        NEWEST_BEGUN.fetch_max(block_made, Ordering::Relaxed);
+        let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+        unseen.retain(|_, b| *b > finished);
+        unseen.insert(raw, block_made);
+    }
 }
 
 /// Pooled textures made while submissions begun before them may still run:
@@ -639,6 +716,101 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+/// Creates one 64 MiB default-heap block for pooled textures and makes it
+/// resident and mapped into the card's address space. Always called OUTSIDE
+/// `TEXTURES.lock()` so `victory-list` threads never block on kernel D3D12
+/// heap allocation or residency waits.
+fn make_texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of texture memory");
+    }
+    if let Some(h) = &heap {
+        let ok = if let Some(host) = crate::host::made_host() {
+            host.enqueue_resident(h)
+        } else {
+            crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+        };
+        if let Err(e) = ok {
+            tracing::warn!(error = %e, "a block of texture memory is not resident");
+            return None;
+        }
+    }
+    heap
+}
+
+/// Signals a single background worker (`victory-pool-grow`) to pre-allocate
+/// empty 64 MiB texture blocks up to `Ripe::now().ahead` off the critical path
+/// of `victory-list` threads.
+fn grow_texture_ahead(device: &ID3D12Device) {
+    struct GrowDevice(ID3D12Device);
+    // SAFETY: `ID3D12Device` is free-threaded.
+    unsafe impl Send for GrowDevice {}
+    unsafe impl Sync for GrowDevice {}
+
+    struct Grower {
+        lock: Mutex<Option<GrowDevice>>,
+        wake: std::sync::Condvar,
+    }
+    static GROWER: std::sync::OnceLock<Grower> = std::sync::OnceLock::new();
+    let grower = GROWER.get_or_init(|| {
+        let g = Grower { lock: Mutex::new(None), wake: std::sync::Condvar::new() };
+        let _ = std::thread::Builder::new().name("victory-pool-grow".into()).spawn(|| {
+            let grower = GROWER.wait();
+            loop {
+                let device = {
+                    let mut slot = grower.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while slot.is_none() {
+                        slot = grower.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+                    }
+                    slot.take().unwrap()
+                };
+                loop {
+                    let ripe = Ripe::now();
+                    let t = now();
+                    let need = {
+                        let pool = lock(&TEXTURES);
+                        if ripe.ahead == 0 || !pool.can_grow(t) {
+                            false
+                        } else {
+                            let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+                            empty < ripe.ahead
+                        }
+                    };
+                    if !need {
+                        break;
+                    }
+                    let made_at = crate::host::submissions().0;
+                    match make_texture_block(&device.0) {
+                        Some(heap) => {
+                            lock(&TEXTURES).add(heap, made_at);
+                        }
+                        None => {
+                            lock(&TEXTURES).note_growth_refused(now());
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        g
+    });
+    if let Ok(mut slot) = grower.lock.try_lock()
+        && slot.is_none()
+    {
+        *slot = Some(GrowDevice(device.clone()));
+        grower.wake.notify_one();
+    }
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -667,28 +839,39 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let align = info.Alignment.max(1);
+    let ripe = Ripe::now();
+    let tick = now();
+    let (taken, need_ahead) = lock(&TEXTURES).try_take_ripe(info.SizeInBytes, align, tick, ripe);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
+    let (piece, heap, again, block_made) = match taken {
+        Some(hit) => {
+            if need_ahead {
+                grow_texture_ahead(device);
+            }
+            hit
         }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
+        None => {
+            let max_len = if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 };
+            if info.SizeInBytes == 0 || info.SizeInBytes > max_len || !lock(&TEXTURES).can_grow(tick) {
+                return None;
+            }
+            let made_at = crate::host::submissions().0;
+            let Some(new_heap) = make_texture_block(device) else {
+                lock(&TEXTURES).note_growth_refused(now());
+                return None;
+            };
+            let (hit, need_more) = {
+                let mut pool = lock(&TEXTURES);
+                pool.add(new_heap, made_at);
+                pool.try_take_ripe(info.SizeInBytes, align, now(), Ripe::now())
+            };
+            if need_more {
+                grow_texture_ahead(device);
+            }
+            hit?
         }
-        heap
-    })?;
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -697,7 +880,7 @@ pub(crate) unsafe fn texture(
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
-            made_now(&made);
+            made_now(&made, block_made);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());

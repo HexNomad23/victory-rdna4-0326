@@ -231,7 +231,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.half_views);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.half_views, &host.written_uavs);
     Ok(Translated {
         host,
         threads,
@@ -693,6 +693,13 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         21 => Some((64, None)),
         22 => Some((32, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
+        // Official GDKX 2026.10 (`d3d12_xs.h:14226-14230`) Xbox PSO stream subobjects
+        // (`(4 + sizeof(DESC)).next_multiple_of(8)`):
+        25 => Some((40, None)), // PIXEL_SHADER_OPTIONS (32 B)
+        26 => Some((32, None)), // DEPTH_STENCIL_OPTIONS (24 B)
+        27 => Some((64, None)), // GRAPHICS_SHADER_LIMITS (60 B)
+        28 => Some((16, None)), // TESSELLATION_PARAMETERS (12 B)
+        29 => Some((32, None)), // COMPUTE_SHADER_LIMITS (24 B)
         _ => None,
     }
 }

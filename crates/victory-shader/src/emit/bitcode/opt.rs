@@ -541,6 +541,9 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
+                    (Bin::URem, _, Some(1)) => Some(self.k(ty, bits, 0)),
+                    (Bin::Shl | Bin::LShr | Bin::AShr, Some(0), _) => Some(a),
                     _ => None,
                 }
             }
@@ -721,6 +724,34 @@ impl Module {
             Op::Phi(_) => Effect::Lanes,
             Op::Call(f, _) => effects[*f as usize],
         }
+    }
+
+    /// Whether instruction `i` is a DXIL memory load through a handle annotated
+    /// as `globallycoherent` (`props0 & 0x4000 != 0`): such reads must never be
+    /// deduplicated by `LOADS` CSE within a block.
+    fn is_coherent_read(&self, i: u32) -> bool {
+        let Op::Call(_, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let Some(&V::Inst(h)) = args.get(1) else {
+            return false;
+        };
+        let Op::Call(f, h_args) = &self.insts[h as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(p)) = h_args.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(elems) = &self.consts[p as usize].1 else {
+            return false;
+        };
+        let Some(&p0) = elems.first() else {
+            return false;
+        };
+        matches!(self.consts[p0 as usize].1, Const::Int(bits) if (bits as u32) & 0x4000 != 0)
     }
 
     fn key(&self, i: u32) -> Option<Key> {
@@ -914,9 +945,11 @@ impl Module {
                     added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
+                // the whole block): the block's own earlier one. Never CSE
+                // reads through `globallycoherent` (`0x4000`) handles.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
+                    && !self.is_coherent_read(i)
                     && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = read.get(&key) {

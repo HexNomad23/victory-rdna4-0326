@@ -271,6 +271,10 @@ impl Module {
         self.types[t.0 as usize] == TypeDef::Void
     }
 
+    pub(crate) fn has_func(&self, name: &str) -> bool {
+        self.func_ids.contains_key(name)
+    }
+
     fn constant(&mut self, ty: Ty, c: Const) -> V {
         if let Some(&i) = self.const_ids.get(&(ty, c.clone())) {
             return V::Const(i);

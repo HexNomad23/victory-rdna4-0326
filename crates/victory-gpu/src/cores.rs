@@ -263,20 +263,23 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for unless VICTORY_LANE_CORE
-    // dedicates one physical core to the submitting thread.
-    if fast.is_empty() && !lane_core() {
-        return;
-    }
-    if what == "victory-submit" && lane_core() {
-        // SAFETY: raises only this submitting thread's priority slightly (+1)
-        // so background workers do not preempt it.
+    // Always elevate the three single-threaded critical-path pipeline threads
+    // (`victory-submit`, `victory-heap-sync`, `victory-relay`) slightly (+1)
+    // so parallel worker pools (`VICTORY_THIN`, `victory-land`, `dstorage`)
+    // never preempt them on uniform-cache 8C/8T CPUs.
+    if matches!(what, "victory-submit" | "victory-heap-sync" | "victory-relay") {
+        // SAFETY: raises only this critical-path thread's priority by +1.
         unsafe {
             windows_sys::Win32::System::Threading::SetThreadPriority(
                 windows_sys::Win32::System::Threading::GetCurrentThread(),
                 1, // THREAD_PRIORITY_ABOVE_NORMAL
             );
         }
+    }
+    // All alike (or nothing known): nothing to ask for unless VICTORY_LANE_CORE
+    // dedicates one physical core to the submitting thread.
+    if fast.is_empty() && !lane_core() {
+        return;
     }
     // SAFETY: our own thread; the handle stays open.
     let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
