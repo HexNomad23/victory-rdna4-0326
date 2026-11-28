@@ -111,10 +111,10 @@ pub extern "system" fn XMemVirtualAlloc(
     // (`XMemMapPhysicalPages`); on the host only a placeholder can.
     // shortcut: committing part of such a reservation later would fail
     // (the title's 23 calls never do); replace that part of the
-    // placeholder then. Per GDKX `xmem.h:64` & `system-memory-porting.md`,
-    // `XMEM_MAPPABLE` (0x20) is also placeholder-capable on 2 MiB reservations.
-    const XMEM_MAPPABLE: u32 = 0x20;
-    let placeholder = (kind & PAGES_64K == PAGES_64K || kind & XMEM_MAPPABLE != 0) && kind & MEM_COMMIT == 0;
+    // placeholder then. Per GDKX `xmem.h:64, 100-106`, `XMEM_MAPPABLE` (0x20)
+    // is a bit in `flags: u64` (`XMemFlags`), NOT `kind: u32` (`AllocationType`).
+    const XMEM_MAPPABLE: u64 = 0x20;
+    let placeholder = (kind & PAGES_64K == PAGES_64K || flags & XMEM_MAPPABLE != 0) && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
@@ -179,6 +179,9 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        TITLE_VIRTUAL_COMMIT.fetch_add(size, Ordering::Relaxed);
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
@@ -383,6 +386,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
+    TITLE_HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
@@ -402,11 +406,18 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         let watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize));
         if attributes & ALLOC_32BIT != 0 || watched {
+            let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if windows_sys::Win32::System::Memory::VirtualQuery(address, &mut mbi, size_of_val(&mbi)) != 0
+                && mbi.State == MEM_COMMIT
+            {
+                sub_sat(&TITLE_VIRTUAL_COMMIT, mbi.RegionSize);
+            }
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        sub_sat(&TITLE_HEAP_BYTES, size);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -504,9 +515,15 @@ impl Section {
         if !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
+        let mut newly = 0usize;
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            if word.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                newly += 1;
+            }
+        }
+        if newly > 0 {
+            TITLE_PHYSICAL_COMMIT.fetch_add(newly * PAGE, Ordering::Relaxed);
         }
         true
     }
@@ -520,6 +537,14 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        let committed_pages: usize = self
+            .committed
+            .iter()
+            .map(|w| w.load(Ordering::Relaxed).count_ones() as usize)
+            .sum();
+        if committed_pages > 0 {
+            sub_sat(&TITLE_PHYSICAL_COMMIT, committed_pages * PAGE);
+        }
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -2303,11 +2328,21 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
-// shortcut: all fields are filled whatever the flags ask for, and use is
-// not split by bandwidth class (GPU-optimal use reads 0); track
-// allocations per class if a title budgets from that field.
+/// Title-owned memory usage counters (bytes), excluding VIctory's own D3D12
+/// shadows, staging pools, command allocators, and shader caches so
+/// `XMemGetWorkingSetStatistics` reflects the true Series X Title Partition
+/// footprint per GDKX `xmem.h:172-209` & `system-memory-overview.md:71-84`.
+static TITLE_VIRTUAL_COMMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TITLE_PHYSICAL_COMMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TITLE_HEAP_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn sub_sat(counter: &std::sync::atomic::AtomicUsize, amount: usize) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(amount)));
+}
+
+/// The title's budget and its tracked title-owned allocations (not raw Windows
+/// process commit, which includes 15+ GB of PC emulator/driver overhead and
+/// caused RAGE to think it was 2.4x over its 13.5 GiB Xbox Series X limit).
 pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
@@ -2319,20 +2354,25 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
+    let phys_used = TITLE_PHYSICAL_COMMIT.load(Ordering::Relaxed);
+    let virt_used = TITLE_VIRTUAL_COMMIT.load(Ordering::Relaxed);
+    let heap_used = TITLE_HEAP_BYTES.load(Ordering::Relaxed);
+    let tracked = phys_used.saturating_add(virt_used).saturating_add(heap_used);
+    // Keep within both Windows' process commit and a reasonable fraction of the
+    // Series X title budget if the title tracks allocations externally.
+    let title_used = if tracked > 0 {
+        tracked.min(counters.PagefileUsage)
+    } else {
+        counters.PagefileUsage.min(title_limit)
+    };
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
+        gpu_optimal_used: phys_used.min(gpu_optimal),
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -2341,6 +2381,10 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            phys_mb = phys_used >> 20,
+            virt_mb = virt_used >> 20,
+            heap_mb = heap_used >> 20,
+            proc_commit_mb = counters.PagefileUsage >> 20,
             "the title asks how much memory it uses"
         );
     }
@@ -2374,18 +2418,42 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    const MEM_DECOMMIT: u32 = windows_sys::Win32::System::Memory::MEM_DECOMMIT;
     let base = address as usize;
-    if base != 0 && size > 0 {
+    // `VirtualFree(addr, 0, MEM_RELEASE)` passes `size == 0` by Win32 contract;
+    // query `RegionSize` before releasing so hole caches, title-memory stats,
+    // and GPU invalidation see the full released span.
+    let mut effective_size = size;
+    let mut committed_freed = 0usize;
+    if base != 0 && (size == 0 || kind & (MEM_RELEASE | MEM_DECOMMIT) != 0) {
+        let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION =
+            unsafe { std::mem::zeroed() };
+        if unsafe {
+            windows_sys::Win32::System::Memory::VirtualQuery(address, &mut mbi, size_of_val(&mbi))
+        } != 0
+        {
+            if effective_size == 0 {
+                effective_size = mbi.RegionSize;
+            }
+            if mbi.State == MEM_COMMIT && kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 {
+                committed_freed = effective_size.min(mbi.RegionSize);
+            }
+        }
+    }
+    if base != 0 && effective_size > 0 {
         if let Ok(mut physical) = PHYSICAL.try_lock() {
-            invalidate_holes(&mut physical.holes, base, size);
+            invalidate_holes(&mut physical.holes, base, effective_size);
         } else {
             let mut physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
-            invalidate_holes(&mut physical.holes, base, size);
+            invalidate_holes(&mut physical.holes, base, effective_size);
         }
     }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
-        victory_gpu::title_memory_freed(base, size);
+        victory_gpu::title_memory_freed(base, effective_size);
+        if committed_freed > 0 {
+            sub_sat(&TITLE_VIRTUAL_COMMIT, committed_freed);
+        }
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }

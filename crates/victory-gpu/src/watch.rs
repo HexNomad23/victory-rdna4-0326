@@ -3415,24 +3415,34 @@ fn unguard(g: &Guards, blocks: &[usize]) {
             if count == 1 {
                 one_block(start);
             } else {
+                // Verify the entire contiguous run belongs to a single uniform
+                // committed `PAGE_READONLY` region before coalescing
+                // `VirtualProtect`, so mixed/executable/foreign pages are never
+                // overwritten or restored with the wrong protection.
+                let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION =
+                    unsafe { std::mem::zeroed() };
+                let uniform_ro = unsafe {
+                    windows_sys::Win32::System::Memory::VirtualQuery(
+                        (start * BLOCK) as *const _,
+                        &mut mbi,
+                        std::mem::size_of_val(&mbi),
+                    )
+                } != 0
+                    && mbi.State == windows_sys::Win32::System::Memory::MEM_COMMIT
+                    && mbi.Protect == PAGE_READONLY
+                    && (mbi.BaseAddress as usize)
+                        .saturating_add(mbi.RegionSize)
+                        >= (start + count) * BLOCK;
                 let mut old = 0;
-                // SAFETY: contiguous blocks we guarded.
-                let ok = unsafe {
-                    VirtualProtect((start * BLOCK) as *const _, count * BLOCK, PAGE_READWRITE, &mut old)
-                };
-                if ok != 0 && matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                if uniform_ro
+                    && unsafe {
+                        VirtualProtect((start * BLOCK) as *const _, count * BLOCK, PAGE_READWRITE, &mut old)
+                    } != 0
+                {
                     for &block in &sorted[i..end] {
                         PROTECTED.clear(block);
                     }
                 } else {
-                    // Mixed or unexpected protection (or cross-allocation boundary):
-                    // fall back per-block so foreign memory keeps its protection.
-                    if ok != 0 {
-                        // SAFETY: restore unexpected protection on the run before per-block check.
-                        unsafe {
-                            VirtualProtect((start * BLOCK) as *const _, count * BLOCK, old, &mut old);
-                        }
-                    }
                     for &block in &sorted[i..end] {
                         one_block(block);
                     }

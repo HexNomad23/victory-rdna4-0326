@@ -120,7 +120,39 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        256 << 20
+    } else if crate::residency::limited_host_ram() {
+        192 << 20
+    } else {
+        384 << 20
+    }
+}
+
+/// Drops idle submission upload buffers down to `keep_bytes` (called by `sweep`).
+pub(super) fn trim(keep_bytes: u64) {
+    let dropped: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_empty() {
+            return;
+        }
+        if keep_bytes == 0 {
+            std::mem::take(&mut *spare)
+        } else {
+            spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+            let mut total: u64 = spare.iter().map(|m| m.size).sum();
+            let mut out = Vec::new();
+            while total > keep_bytes && !spare.is_empty() {
+                let removed = spare.remove(0);
+                total -= removed.size;
+                out.push(removed);
+            }
+            out
+        }
+    };
+    if !dropped.is_empty() {
+        super::drop_async(dropped);
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

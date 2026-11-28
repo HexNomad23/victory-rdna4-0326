@@ -442,9 +442,9 @@ fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
         return KEPT_MS;
     }
-    const NORMAL_MS: u64 = 30_000;
-    const MODERATE_MS: u64 = 30_000;
-    const HIGH_MS: u64 = 5_000;
+    const NORMAL_MS: u64 = 20_000;
+    const MODERATE_MS: u64 = 10_000;
+    const HIGH_MS: u64 = 3_000;
     let Some(avail) = avail_phys else {
         return NORMAL_MS;
     };
@@ -588,8 +588,20 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
+    if pressured {
         trim_spare_chunks();
+        send::trim(if critical { 64 << 20 } else { 192 << 20 });
+        upq::trim(if critical { 32 << 20 } else { 96 << 20 });
+        crate::shadow::trim_snapshot_pool(if critical { 64 << 20 } else { 192 << 20 });
+        crate::list::trim_idle(if critical { 64 } else { 224 });
+        trim_preludes(if critical { 16 } else { 64 });
+        card_steps::trim_pool(if critical { 16 } else { 64 });
+    } else if crate::residency::limited_host_ram() {
+        send::trim(256 << 20);
+        upq::trim(128 << 20);
+        crate::shadow::trim_snapshot_pool(256 << 20);
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -1715,6 +1727,20 @@ fn give_prelude(prelude: Prelude) {
     }
 }
 
+/// Drops excess idle prelude lists (and their command allocators) under pressure.
+fn trim_preludes(keep: usize) {
+    let dropped: Vec<Prelude> = {
+        let mut pool = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.0.len() <= keep {
+            return;
+        }
+        pool.0.drain(keep..).collect()
+    };
+    if !dropped.is_empty() {
+        drop_async(dropped);
+    }
+}
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
@@ -2547,6 +2573,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             let back = if scratch_pool() {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
+                } else if crate::residency::limited_host_ram() && !crate::residency::critical_commit() {
+                    96 << 20
                 } else if !crate::residency::critical_commit() {
                     192 << 20
                 } else {
@@ -2583,7 +2611,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// under critical commit (< 1.5 GiB).
 fn trim_spare_chunks() {
     trim_spare_uploads();
-    let keep_slabs = if crate::residency::critical_commit() { 0 } else { 4 };
+    let keep_slabs = if crate::residency::critical_commit() { 0 } else { 2 };
     let freed_slabs: Vec<ID3D12Resource> = {
         let mut slabs = SCRATCH_SLABS.lock().unwrap_or_else(|e| e.into_inner());
         let mut idle = 0usize;
@@ -2607,7 +2635,7 @@ fn trim_spare_chunks() {
     if !freed_slabs.is_empty() {
         drop_async(freed_slabs);
     }
-    let keep_bytes: u64 = if crate::residency::critical_commit() { 0 } else { 64 << 20 };
+    let keep_bytes: u64 = if crate::residency::critical_commit() { 0 } else { 32 << 20 };
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.bytes <= keep_bytes {
@@ -5557,7 +5585,23 @@ impl Host {
                 check_items.push((&pass.shadow.buffer, before, pass.span, size as u32, pass.at, mode));
             }
             let check_batch = build_card_batch(&self.device, work, &check_items);
-            work.taken = compares.taken;
+            if check_batch.is_none() && !check_items.is_empty() {
+                // Ring overflow: do NOT leave `compared = true` or advance
+                // `work.taken`, otherwise `relay_card_back` would read stale
+                // `differs` and either drop UAV write-backs or copy another
+                // buffer's snapshot into title memory! Force full readback.
+                tracing::warn!(
+                    items = check_items.len(),
+                    desc_taken = work.desc_taken,
+                    jobs_taken = work.jobs_taken,
+                    "card compare ring full: falling back to full readback for this submission"
+                );
+                for r in &mut plan.ranges {
+                    r.compared = false;
+                }
+            } else {
+                work.taken = compares.taken;
+            }
             work.out += 1;
             let check_prelude = if check_batch.is_some() { work.check.pop() } else { None };
             let reset_snap = if check_batch.is_some() && work.snap_reset {
@@ -6853,12 +6897,10 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
-                upcheck::at_rest(self);
-            }
+            // Every step inside `sweep()` already checks COM/Arc refcounts
+            // and routes drops through `retire()`/`drop_async()`, so running
+            // `sweep()` without draining the GPU eliminates a clockwork
+            // 25-60+ ms pipeline bubble every 1.5 seconds.
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -10511,21 +10553,29 @@ pub(crate) fn write_mapped_direct(dst: *mut u8, src: *const u8, len: usize) {
     read_pieces(src, dst, len);
 }
 
-/// After a failed bulk read into host memory, skip contiguous holes using
-/// Victory's own `inplace::shown_runs` record (avoiding 2-8.8 ms Windows
-/// `VirtualQuery` page-table walks across 1-2 GiB pools!). Never cache across
-/// copies: the title may remap the same address.
+/// After a failed bulk read into host memory, copy mapped `XMemMapPhysicalPages`
+/// runs directly and read any gaps outside `shown_runs` via `read_pieces` (since
+/// `shown_runs` does not track private `VirtualAlloc` committed pages — blindly
+/// zeroing gaps would wipe vertex/bone/constant buffers straddling an arena edge!).
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
     let start = src as usize;
+    let end = start.saturating_add(len);
     let runs = crate::inplace::shown_runs(start, len);
     if !runs.is_empty() {
-        // SAFETY: `read_sparse` is only called with a writable host destination.
-        unsafe { dst.write_bytes(0, len) };
+        let mut cursor = start;
         for (at, n) in runs {
+            if at > cursor {
+                let gap = at - cursor;
+                read_pieces(cursor as *const u8, dst.wrapping_add(cursor - start), gap);
+            }
             let to = dst.wrapping_add(at - start);
             if !read(at as *const u8, to, n) {
                 read_pieces(at as *const u8, to, n);
             }
+            cursor = at.saturating_add(n);
+        }
+        if cursor < end {
+            read_pieces(cursor as *const u8, dst.wrapping_add(cursor - start), end - cursor);
         }
         return;
     }
@@ -10849,6 +10899,7 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    allow_tearing: bool,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -11329,10 +11380,15 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            let swap_flags = if p.allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, swap_flags)
             };
             match resized {
                 Ok(()) => {
@@ -11547,7 +11603,12 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let status = p.swap_chain.Present(0, present_flags);
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -11576,6 +11637,16 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let allow_tearing = factory.cast::<IDXGIFactory5>().is_ok_and(|f5| {
+                let mut supported = 0u32;
+                f5.CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&raw mut supported).cast(),
+                    size_of::<u32>() as u32,
+                )
+                .is_ok()
+                    && supported != 0
+            });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -11587,6 +11658,11 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             let swap_chain = factory
@@ -11594,7 +11670,7 @@ impl Host {
                 .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, allow_tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -11607,6 +11683,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                allow_tearing,
             })
         }
     }
@@ -13073,20 +13150,20 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn ram_idle_ms_scales_with_pressure() {
         let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
         assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
-        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 30_000);
-        assert_eq!(super::ram_idle_for(None, true), 30_000);
+        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 20_000);
+        assert_eq!(super::ram_idle_for(None, true), 20_000);
         let gib = 1024 * 1024 * 1024;
         // Normal (>= 4 GiB)
-        assert_eq!(ram_idle_ms(Some(8 * gib)), 30_000);
-        assert_eq!(ram_idle_ms(Some(4 * gib)), 30_000);
+        assert_eq!(ram_idle_ms(Some(8 * gib)), 20_000);
+        assert_eq!(ram_idle_ms(Some(4 * gib)), 20_000);
         // Moderate (2 GiB..4 GiB)
-        assert_eq!(ram_idle_ms(Some(4 * gib - 1)), 30_000);
-        assert_eq!(ram_idle_ms(Some(2 * gib)), 30_000);
+        assert_eq!(ram_idle_ms(Some(4 * gib - 1)), 10_000);
+        assert_eq!(ram_idle_ms(Some(2 * gib)), 10_000);
         // High (< 2 GiB)
-        assert_eq!(ram_idle_ms(Some(2 * gib - 1)), 5_000);
-        assert_eq!(ram_idle_ms(Some(0)), 5_000);
+        assert_eq!(ram_idle_ms(Some(2 * gib - 1)), 3_000);
+        assert_eq!(ram_idle_ms(Some(0)), 3_000);
         // Missing falls back to normal
-        assert_eq!(ram_idle_ms(None), 30_000);
+        assert_eq!(ram_idle_ms(None), 20_000);
     }
 }
 

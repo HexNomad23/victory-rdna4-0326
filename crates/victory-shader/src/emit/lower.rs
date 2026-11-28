@@ -4535,12 +4535,12 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
-        // Fast hardware DXIL `Ubfe` (51) / `Ibfe` (52) for constant widths < 32
-        // (100% bit-exact with GFX10 `v_bfe_u32/i32`; widths >= 32 fall through
-        // to the full shift/mask sequence because DXIL masks width to 5 bits).
+        // Fast hardware DXIL `Ibfe` (51, signed) / `Ubfe` (52, unsigned) for
+        // constant widths < 32 (100% bit-exact with GFX10 `v_bfe_i32/u32`;
+        // widths >= 32 fall through because DXIL masks width to 5 bits).
         if self.s.m.int_k(width).is_some_and(|(_, w)| w < 32) {
             let i32t = self.s.t.i32;
-            let op = if signed { 52 } else { 51 };
+            let op = if signed { 51 } else { 52 };
             return self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, op, &[width, off, a]);
         }
         let (k31, k32, zero, one, ones) = (
@@ -10134,13 +10134,18 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit result outside a VGPR");
         };
         let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
+        // SDWA: the word written, the other one kept (preserve = 2), sign-
+        // extended (sext = 1), or zero-padded (pad = 0).
         let mut keep = true;
+        let mut sext = false;
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
                 (4, 2) => {}
                 (5, 2) => high = true,
+                (4 | 6, 1) => {
+                    keep = false;
+                    sext = true;
+                }
                 (4 | 6, _) => keep = false,
                 (5, _) => (high, keep) = (true, false),
                 _ => return Err("an SDWA destination of a 16-bit operation"),
@@ -10157,6 +10162,9 @@ impl<'a> Lower<'a> {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
             self.s.m.bin(c, Bin::Or, o, x)
+        } else if sext {
+            let shifted = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::AShr, shifted, k16)
         } else {
             let keep = self.s.m.i32(0xFFFF_0000);
             let o = self.s.m.bin(c, Bin::And, old, keep);

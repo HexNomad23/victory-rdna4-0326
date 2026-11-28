@@ -237,6 +237,36 @@ pub(super) fn give_back(slot: Slot) {
     }
 }
 
+/// Releases excess idle VRAM bounce buffers so copy-queue uploads never push
+/// discrete VRAM into WDDM Shared System Memory.
+pub(super) fn trim(keep_bytes: u64) {
+    let dropped: Vec<Slot> = {
+        let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(q)) = guard.as_mut() else {
+            return;
+        };
+        if q.free.is_empty() {
+            return;
+        }
+        if keep_bytes == 0 {
+            std::mem::take(&mut q.free)
+        } else {
+            q.free.sort_by_key(|s| std::cmp::Reverse(s.bounce.as_ref().map_or(0, |b| b.1)));
+            let mut total: u64 = q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum();
+            let mut out = Vec::new();
+            while total > keep_bytes && !q.free.is_empty() {
+                let removed = q.free.remove(0);
+                total -= removed.bounce.as_ref().map_or(0, |b| b.1);
+                out.push(removed);
+            }
+            out
+        }
+    };
+    if !dropped.is_empty() {
+        super::drop_async(dropped);
+    }
+}
+
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
     let [subs, bytes, copies, before] = [0, 1, 2, 3].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);

@@ -1382,7 +1382,7 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    const KEPT: usize = 192 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
@@ -1397,6 +1397,31 @@ fn give_back(v: Vec<u8>) {
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);
+    drop(gone);
+}
+
+/// Drops idle CPU snapshot buffers down to `keep_bytes` (called by `sweep`).
+pub(crate) fn trim_snapshot_pool(keep_bytes: usize) {
+    let gone: Vec<Vec<u8>> = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_empty() {
+            return;
+        }
+        if keep_bytes == 0 {
+            std::mem::take(&mut *pool)
+        } else {
+            pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+            let (mut kept, mut total) = (0usize, 0usize);
+            for v in pool.iter() {
+                total = total.saturating_add(v.capacity());
+                if total > keep_bytes {
+                    break;
+                }
+                kept += 1;
+            }
+            pool.split_off(kept)
+        }
+    };
     drop(gone);
 }
 
@@ -3431,6 +3456,11 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // Mark the shadow as GPU-written even when discovered via
+        // `VICTORY_PICKED_WRITES` (e.g., bindless ped skinning buffers) so
+        // `host/place.rs::shaders_own` routes subsequent copies from VRAM
+        // instead of stale title RAM.
+        self.written.store(true, Ordering::Relaxed);
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
@@ -5285,9 +5315,11 @@ type Found = (u64, u64, u64, u64, std::sync::Weak<Shadow>);
 type FoundRange = (u64, u64, u64, u64, std::sync::Weak<Shadow>);
 /// A loose-window TLS cache entry `(start, len, LOOSE_CHANGED, shadow)`.
 type FoundLoose = (u64, u64, u64, std::sync::Weak<Shadow>);
-/// Strong TLS cache entry for in-place (`Shadow::in_place`) intervals so hot
-/// per-draw CBVs (`23,000+/frame`) avoid `Weak::upgrade` / `Arc::drop` atomic
-/// cache-line bouncing across all `victory-list` worker threads.
+/// Strong TLS cache entry for permanent in-place (`Shadow::in_place`, `lc == 0`)
+/// intervals so hot per-draw CBVs (`23,000+/frame`) avoid `Weak::upgrade` /
+/// `Arc::drop` atomic cache-line bouncing across all `victory-list` threads.
+/// Evictable loose windows (`lc != 0`) are never stored here so idle threads
+/// cannot pin evicted windows.
 type FoundInPlace = (u64, u64, u64, u64, Arc<Shadow>);
 
 thread_local! {
@@ -5302,8 +5334,9 @@ thread_local! {
     static FOUND_RANGES: std::cell::RefCell<Vec<FoundRange>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Hot windows from [`LOOSE`] (direct-mapped hash table keyed by `(start, len)` + `LOOSE_CHANGED`).
     static FOUND_LOOSE: std::cell::RefCell<Vec<FoundLoose>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Lock-free strong cache of up to 8 verified non-overlapping in-place
-    /// intervals (`BUFFERS_CHANGED` + `LOOSE_CHANGED` validated on every hit).
+    /// Lock-free strong cache of up to 8 verified non-overlapping permanent
+    /// in-place intervals (`BUFFERS_CHANGED` + `SHADOW_EVICTED` validated on
+    /// every hit; only `lc == 0` title buffers are cached).
     static FOUND_IN_PLACE: std::cell::RefCell<Vec<FoundInPlace>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -5458,6 +5491,12 @@ pub(crate) fn evict_epoch() -> u64 {
     SHADOW_EVICTED.load(Ordering::Acquire)
 }
 
+/// Invalidates per-list descriptor caches (`ListViews`) when a late-written CBV
+/// page is promoted to (or removed from) in-place unified memory.
+pub(crate) fn note_in_place_promoted() {
+    SHADOW_EVICTED.fetch_add(1, Ordering::SeqCst);
+}
+
 fn found_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let changed = LOOSE_CHANGED.load(Ordering::Acquire);
     let shadow = FOUND_LOOSE.with(|r| {
@@ -5609,21 +5648,17 @@ pub(crate) fn with_in_place<R>(
 ) -> Option<R> {
     let end = address.checked_add(len.max(1))?;
     let buf_changed = BUFFERS_CHANGED.load(Ordering::Acquire);
-    let loose_changed = LOOSE_CHANGED.load(Ordering::Acquire);
-    let is_fine = fine();
+    let evicted = SHADOW_EVICTED.load(Ordering::Acquire);
     let mut f = Some(f);
     if quick_find() {
         let hit = FOUND_IN_PLACE.with(|cell| {
             let mut cache = cell.borrow_mut();
-            if cache.first().is_some_and(|e| e.2 != buf_changed) {
+            if cache.first().is_some_and(|e| e.2 != buf_changed || e.3 != evicted) {
                 cache.clear();
                 return None;
             }
             let pos = cache.iter().position(|e| {
-                e.2 == buf_changed
-                    && address >= e.0
-                    && end <= e.1
-                    && (e.3 == 0 || (e.3 == loose_changed && !is_fine))
+                e.2 == buf_changed && e.3 == evicted && address >= e.0 && end <= e.1
             })?;
             if pos > 0 {
                 cache.swap(0, pos);
@@ -5637,31 +5672,40 @@ pub(crate) fn with_in_place<R>(
             return hit;
         }
     }
-    let shadow = lookup(address, len, false)?;
+    let Some(shadow) = lookup(address, len, false) else {
+        return crate::inplace::with_late_cbv(address, len, f?);
+    };
     if !shadow.in_place() {
-        return None;
+        return crate::inplace::with_late_cbv(address, len, f?);
     }
     if quick_find() {
-        // Populate `FOUND_IN_PLACE` from the verified non-overlapping interval
-        // that `lookup` just inserted into `FOUND_RANGES`.
+        // Populate `FOUND_IN_PLACE` only for permanent registered title buffers
+        // (`lc == 0`) from the verified non-overlapping interval in `FOUND_RANGES`.
         let now_buf_changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+        let now_evicted = SHADOW_EVICTED.load(Ordering::Acquire);
         let interval = FOUND_RANGES.with(|r| {
             let r = r.borrow();
             r.iter()
-                .find(|e| e.2 == now_buf_changed && address >= e.0 && end <= e.1)
-                .map(|e| (e.0, e.1, e.2, e.3))
+                .find(|e| e.2 == now_buf_changed && e.3 == 0 && address >= e.0 && end <= e.1)
+                .map(|e| (e.0, e.1, e.2))
         });
-        if let Some((lo, hi, bc, lc)) = interval {
+        if let Some((lo, hi, bc)) = interval {
             FOUND_IN_PLACE.with(|cell| {
                 let mut cache = cell.borrow_mut();
-                if cache.first().is_some_and(|e| e.2 != bc) {
+                if cache.first().is_some_and(|e| e.2 != bc || e.3 != now_evicted) {
                     cache.clear();
                 }
-                if !cache.iter().any(|e| e.0 == lo && e.1 == hi) {
+                let entry = (lo, hi, bc, now_evicted, shadow.clone());
+                if let Some(pos) = cache.iter().position(|e| e.0 == lo && e.1 == hi) {
+                    cache[pos] = entry;
+                    if pos > 0 {
+                        cache.swap(0, pos);
+                    }
+                } else {
                     if cache.len() >= 8 {
                         cache.pop();
                     }
-                    cache.push((lo, hi, bc, lc, shadow.clone()));
+                    cache.push(entry);
                     let last = cache.len() - 1;
                     if last > 0 {
                         cache.swap(0, last);
@@ -6214,13 +6258,13 @@ pub(crate) fn exact_bucket(len: u64) -> u64 {
 }
 
 /// Byte budget for quarantined + ready recycled buffers in [`exact`]
-/// (`VICTORY_EXACT_POOL_MB`; `0` disables pooling; unset defaults to 256 MiB
-/// under limited host RAM, else 320 MiB).
+/// (`VICTORY_EXACT_POOL_MB`; `0` disables pooling; unset defaults to 128 MiB
+/// under limited host RAM, else 256 MiB).
 fn exact_pool_limit_from(limited_ram: bool, override_mb: Option<u64>) -> u64 {
     match override_mb {
         Some(mb) => mb.saturating_mul(1 << 20),
-        None if limited_ram => 256 << 20,
-        None => 320 << 20,
+        None if limited_ram => 128 << 20,
+        None => 256 << 20,
     }
 }
 
@@ -6895,8 +6939,8 @@ mod exact_tests {
     #[test]
     fn exact_pool_limit_adapts_to_ram_and_override() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(exact_pool_limit_from(false, None), 320 * MIB);
-        assert_eq!(exact_pool_limit_from(true, None), 256 * MIB);
+        assert_eq!(exact_pool_limit_from(false, None), 256 * MIB);
+        assert_eq!(exact_pool_limit_from(true, None), 128 * MIB);
         assert_eq!(exact_pool_limit_from(false, Some(0)), 0);
         assert_eq!(exact_pool_limit_from(true, Some(128)), 128 * MIB);
         assert_eq!(exact_pool_limit_from(false, Some(u64::MAX)), u64::MAX);

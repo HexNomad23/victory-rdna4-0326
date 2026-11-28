@@ -237,8 +237,11 @@ extern "system" fn create_queue(
 /// not starve the other cores); unset: what the title asks for.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // Default 128 MiB floor so large multi-MB RPF chunks never head-of-line
+    // block smaller DirectStorage requests (matching Series X's sub-block
+    // non-blocking headroom while staying light on 32 GiB RAM hosts).
     let floor = *FLOOR_MB.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+        std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(128)
     }) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -852,25 +855,67 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Starts the next read of the highest-priority class with the least virtual
+    /// time whose front request fits in the staging buffer (avoiding priority
+    /// tie-break inversion and head-of-line blocking when a large request waits
+    /// for staging space).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
+        // Collect distinct busy priority classes ordered by (virtual_clock ASC,
+        // class DESC) so REALTIME (3) > HIGH (2) > NORMAL (1) > LOW (0) on ties.
+        let mut classes = [false; 4];
+        for l in self.lanes.values() {
+            if !l.reads.is_empty() {
+                classes[l.class] = true;
+            }
+        }
+        let mut ordered: [(u64, std::cmp::Reverse<usize>, usize); 4] = [(u64::MAX, std::cmp::Reverse(0), 0); 4];
+        let mut n_classes = 0usize;
+        for (c, &is_busy) in classes.iter().enumerate() {
+            if is_busy {
+                ordered[n_classes] = (self.clock[c], std::cmp::Reverse(c), c);
+                n_classes += 1;
+            }
+        }
+        if n_classes == 0 {
             return None;
         }
-        lane.reads.pop_front();
+        ordered[..n_classes].sort_unstable();
+
+        let mut picked: Option<(usize, u64, u64)> = None;
+        let mut saw_staging_block = false;
+        for &(_, _, class) in &ordered[..n_classes] {
+            let best_in_class = self
+                .lanes
+                .iter()
+                .filter(|(_, l)| l.class == class && !l.reads.is_empty())
+                .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+                .min();
+            let Some((_, _, id)) = best_in_class else {
+                continue;
+            };
+            let Some(lane) = self.lanes.get(&id) else {
+                continue;
+            };
+            let Some(&(_, Read { request, .. })) = lane.reads.front() else {
+                continue;
+            };
+            let staging = staging_bytes(&request);
+            if self.staged > 0 && self.staged + staging > self.staging {
+                saw_staging_block = true;
+                continue;
+            }
+            picked = Some((class, id, staging));
+            break;
+        }
+        let Some((class, id, staging)) = picked else {
+            if saw_staging_block {
+                self.starved = true;
+                self.refused += 1;
+            }
+            return None;
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);

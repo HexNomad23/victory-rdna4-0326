@@ -369,7 +369,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// has recorded the upload from it by then.
 fn no_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
+    // Default ON: prevents 300-3,708 ms `MAPPING.read()` stalls during streaming
+    // bursts; `VICTORY_TEXTURE_NO_WAIT=0` restores blocking waits.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Whether a refresh that does not wait ([`no_wait`]) and finds a page
@@ -1433,7 +1435,9 @@ impl Staging {
             // unmapped pages is slow, and nothing tells us when pages
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            // Retry partially-mapped streamed textures every 4 frames (~133 ms
+            // at 30 FPS, matching `draw.rs:3187`) instead of 30 frames (1 full s).
+            if last.partial.is_some_and(|at| frame < at + 4) {
                 return 0;
             }
             last.partial = Some(frame);

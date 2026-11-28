@@ -335,18 +335,38 @@ unsafe fn wait_for_copy(
     // SAFETY: the caller's.
     unsafe {
         if enhanced && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+            let self_copy = from.is_some_and(|src| src.as_raw() == to.as_raw());
             let (sync_b, sync_a, acc_b, acc_a) = if before_copy {
                 (
                     D3D12_BARRIER_SYNC_ALL,
                     D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_ACCESS_COMMON,
-                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    if self_copy {
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE
+                    } else {
+                        D3D12_BARRIER_ACCESS_COPY_DEST
+                    },
                 )
             } else {
                 (
                     D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_SYNC_ALL,
                     D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                )
+            };
+            let (src_sync_b, src_sync_a, src_acc_b, src_acc_a) = if before_copy {
+                (
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                )
+            } else {
+                (
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
                     D3D12_BARRIER_ACCESS_COMMON,
                 )
             };
@@ -361,17 +381,17 @@ unsafe fn wait_for_copy(
                     Size: u64::MAX,
                 },
                 D3D12_BUFFER_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    SyncBefore: src_sync_b,
+                    SyncAfter: src_sync_a,
+                    AccessBefore: src_acc_b,
+                    AccessAfter: src_acc_a,
                     pResource: std::mem::ManuallyDrop::new(None),
                     Offset: 0,
                     Size: u64::MAX,
                 },
             ];
             let mut count = 1u32;
-            if before_copy && let Some(src) = from && src.as_raw() != to.as_raw() {
+            if let Some(src) = from && !self_copy {
                 barriers[1].pResource = std::mem::transmute_copy(src);
                 count = 2;
             }
@@ -385,6 +405,34 @@ unsafe fn wait_for_copy(
             return;
         }
         wait_for_all(host, list);
+    }
+}
+
+/// Between the two halves of a self-copy (`from == to`): orders the read from
+/// `to` into `between` ahead of the write back into `to`.
+unsafe fn wait_self_copy_mid(host: &Host, list: &ID3D12GraphicsCommandList, to: &ID3D12Resource) {
+    // SAFETY: the caller's.
+    unsafe {
+        if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+            let barrier = [D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+                pResource: std::mem::transmute_copy(to),
+                Offset: 0,
+                Size: u64::MAX,
+            }];
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: barrier.as_ptr(),
+                },
+            }]);
+        } else {
+            wait_for_all(host, list);
+        }
     }
 }
 
@@ -433,6 +481,7 @@ impl HostList {
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        wait_self_copy_mid(host, &self.list, &to.buffer);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
@@ -445,7 +494,7 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_copy(host, &self.list, &to.buffer, None, false) };
+        unsafe { wait_for_copy(host, &self.list, &to.buffer, own.as_ref().map(|s| &s.buffer), false) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);

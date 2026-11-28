@@ -43,6 +43,8 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// A compute pipeline (skinning, blend-shapes, culling, indirect args).
+    compute: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -59,8 +61,10 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let compute = graphics.is_none() && shaders.iter().any(|s| s.stage == "compute");
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            compute,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -370,6 +374,21 @@ fn wait_budget() -> Duration {
     })
 }
 
+/// As [`wait_budget`], for compute pipelines (`VICTORY_COMPUTE_WAIT_MS`,
+/// default 500 ms) so slow character skinning / blend-shape compute dispatches
+/// are never silently dropped while dependent character meshes render with
+/// unskinned vertices.
+fn compute_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(500);
+        Duration::from_millis(millis)
+    })
+}
+
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
@@ -469,14 +488,20 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let (bucket, budget) = if screen {
+        (1usize, screen_budget())
+    } else if p.compute {
+        (2usize, compute_budget().max(wait_budget()))
+    } else {
+        (0usize, wait_budget())
+    };
     if budget.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    // taken by a thread waiting now): graphics, screen passes, compute passes.
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[bucket];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,7 +576,10 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            let env_workers = std::env::var("VICTORY_PIPELINE_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok());
+            (worker_count(env_workers, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
         }
     })
 }

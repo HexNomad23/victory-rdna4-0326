@@ -254,6 +254,26 @@ fn idle_most() -> usize {
     })
 }
 
+/// Releases excess idle command lists (and their unshrunk AMD command
+/// allocators) down to `keep` under host memory pressure.
+#[cfg(windows)]
+pub(crate) fn trim_idle(keep: usize) {
+    let dropped: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() <= keep {
+            return;
+        }
+        let drop_n = idle.0.len() - keep;
+        let drained: Vec<Idle> = idle.0.drain(..drop_n).collect();
+        let bytes: u64 = drained.iter().map(|i| i.1).sum();
+        idle.1 = idle.1.saturating_sub(bytes);
+        drained
+    };
+    if !dropped.is_empty() {
+        crate::host::drop_async(dropped);
+    }
+}
+
 /// The most host lists alive before lists that have run are let go instead
 /// of kept, and the idle ones with them (`VICTORY_LIST_CEILING`; unset: no
 /// ceiling, as before). With the -Rdna2 limits about 1,210 are alive in play
@@ -847,7 +867,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // a full global barrier so RDNA 4 PFP/IA/K$/L2 caches stay coherent.
         const BEGIN_ONLY: u32 = 0x1;
         const BUFFER_WRITE_STATES: u32 = 0x8 | 0x100 | 0x400 | 0x40_0000; // UAV | STREAM_OUT | COPY_DEST | RT_AS
-        const BUFFER_NON_UAV_STATES: u32 = 0x1 | 0x2 | 0x100 | 0x200 | 0x400 | 0x800; // VB/CBV | IB | SO | INDIRECT | COPY_DST | COPY_SRC
+        // Include NON_PIXEL_SHADER_RESOURCE (0x40) and PIXEL_SHADER_RESOURCE
+        // (0x80) per GDKX `gpu-synchronization-scarlett.md`: compute skinning
+        // UAV writes read by VS/MS SRV fetches require L0/L1 cache invalidation,
+        // which legacy `UAV_BARRIER(NULL)` does not guarantee on RDNA 4.
+        const BUFFER_NON_UAV_STATES: u32 =
+            0x1 | 0x2 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800; // VB/CBV | IB | NPSR | PSR | SO | INDIRECT | COPY_DST | COPY_SRC
         let mut need_buf_uav = false;
         let mut need_buf_global = false;
         for b in barriers {
@@ -1696,6 +1721,13 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 | 0x0000_0040 // PFP_SYNC_ME (indirect/IB/VB/predication)
                 | 0x0000_0080 // KCACHE_INVALIDATE (constant buffers)
                 | 0x8000_0000; // IDLE
+            // Per GDKX `gpu-synchronization-scarlett.md:70-75`, CS partial
+            // flush + GL0/GL1/GL2 invalidates ensure compute UAV writes (such
+            // as ped skinning) are visible to VS/MS/PS SRV reads on RDNA 4.
+            const SHADING_SRV_SYNC_FLAGS: u32 = 0x0010_0000 // CS_PARTIAL_FLUSH
+                | 0x0000_0100 // GL0_INVALIDATE
+                | 0x0000_0200 // GL1_INVALIDATE
+                | 0x0000_0400; // GL2_INVALIDATE
             if flags & GLOBAL_SYNC_FLAGS != 0 {
                 use windows::Win32::Graphics::Direct3D12::{
                     D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER,
@@ -1705,6 +1737,23 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                     SyncAfter: D3D12_BARRIER_SYNC(0x1),
                     AccessBefore: D3D12_BARRIER_ACCESS(0),
                     AccessAfter: D3D12_BARRIER_ACCESS(0),
+                };
+                // SAFETY: an open list.
+                if !unsafe { list.list.global_barrier(gb) } {
+                    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                    unsafe { list.list.barriers(&[barrier]) };
+                }
+            } else if flags & SHADING_SRV_SYNC_FLAGS != 0 {
+                use windows::Win32::Graphics::Direct3D12::{
+                    D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER,
+                };
+                // Shading-only UAV -> UAV|SRV Enhanced Barrier: flushes CS and
+                // invalidates L0/L1 for VS/MS/PS without stalling CB/DB/Copy.
+                let gb = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(0x100),   // D3D12_BARRIER_SYNC_ALL_SHADING
+                    SyncAfter: D3D12_BARRIER_SYNC(0x100),    // D3D12_BARRIER_SYNC_ALL_SHADING
+                    AccessBefore: D3D12_BARRIER_ACCESS(0x80), // D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    AccessAfter: D3D12_BARRIER_ACCESS(0x90),  // UNORDERED_ACCESS | SHADER_RESOURCE
                 };
                 // SAFETY: an open list.
                 if !unsafe { list.list.global_barrier(gb) } {
@@ -2396,8 +2445,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             }
         };
         let mut need_uav = false;
+        let mut need_srv_uav = false;
         let mut need_global = false;
         let mut tex_transitions: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        const SHADER_RESOURCE_ACCESS: u32 = 0x10; // D3D12_BARRIER_ACCESS_SHADER_RESOURCE
 
         // SAFETY: title (or thin replay) passes `count` valid `TitleBarrierGroup`s.
         let slice = unsafe { std::slice::from_raw_parts(groups.cast::<TitleBarrierGroup>(), count as usize) };
@@ -2422,6 +2473,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             || (b.access_after == 0 && (b.sync_after & NON_UAV_SYNCS) != 0)
                         {
                             need_global = true;
+                        } else if ((b.access_before | b.access_after) & SHADER_RESOURCE_ACCESS) != 0 {
+                            need_srv_uav = true;
                         } else {
                             need_uav = true;
                         }
@@ -2434,9 +2487,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                         std::slice::from_raw_parts(g.ptr.cast::<TitleTextureBarrier>(), g.count as usize)
                     };
                     for b in items {
-                        if b.sync_before == 0 || b.sync_after == 0 || b.sync_after == SYNC_SPLIT {
+                        if b.sync_after == SYNC_SPLIT {
                             continue;
                         }
+                        // Layout transitions (e.g. UNDEFINED -> RT/UAV/SRV with
+                        // `SyncBefore == SYNC_NONE`) MUST still update the host
+                        // texture's legacy state before skipping execution syncs.
                         if !b.resource.is_null()
                             && crate::resource::host_copy_ptr(b.resource) != 0
                             && let Some(wanted) = layout_to_state(b.layout_after)
@@ -2449,12 +2505,17 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                                 D3D12_RESOURCE_STATES(after as i32),
                             ));
                         }
+                        if b.sync_before == 0 || b.sync_after == 0 {
+                            continue;
+                        }
                         if (b.access_before & GLOBAL_ACCESS) != 0
                             || (b.access_after & GLOBAL_ACCESS) != 0
                             || (b.access_before == 0 && (b.sync_before & NON_UAV_SYNCS) != 0)
                             || (b.access_after == 0 && (b.sync_after & NON_UAV_SYNCS) != 0)
                         {
                             need_global = true;
+                        } else if ((b.access_before | b.access_after) & SHADER_RESOURCE_ACCESS) != 0 {
+                            need_srv_uav = true;
                         } else {
                             need_uav = true;
                         }
@@ -2476,6 +2537,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             || (b.access_after == 0 && (b.sync_after & NON_UAV_SYNCS) != 0)
                         {
                             need_global = true;
+                        } else if ((b.access_before | b.access_after) & SHADER_RESOURCE_ACCESS) != 0 {
+                            need_srv_uav = true;
                         } else {
                             need_uav = true;
                         }
@@ -2497,6 +2560,20 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 SyncAfter: D3D12_BARRIER_SYNC(0x1),    // D3D12_BARRIER_SYNC_ALL
                 AccessBefore: D3D12_BARRIER_ACCESS(0), // D3D12_BARRIER_ACCESS_COMMON
                 AccessAfter: D3D12_BARRIER_ACCESS(0),  // D3D12_BARRIER_ACCESS_COMMON
+            };
+            // SAFETY: an open command list.
+            emitted_global = unsafe { list.list.global_barrier(gb) };
+            if !emitted_global {
+                need_uav = true;
+            }
+        } else if need_srv_uav {
+            // Shading-only UAV -> UAV|SRV Enhanced Barrier (compute skinning to
+            // vertex/mesh shader SRV fetch on RDNA 4).
+            let gb = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(0x100),    // D3D12_BARRIER_SYNC_ALL_SHADING
+                SyncAfter: D3D12_BARRIER_SYNC(0x100),     // D3D12_BARRIER_SYNC_ALL_SHADING
+                AccessBefore: D3D12_BARRIER_ACCESS(0x80), // D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                AccessAfter: D3D12_BARRIER_ACCESS(0x90),  // UNORDERED_ACCESS | SHADER_RESOURCE
             };
             // SAFETY: an open command list.
             emitted_global = unsafe { list.list.global_barrier(gb) };

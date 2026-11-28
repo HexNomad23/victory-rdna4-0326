@@ -184,11 +184,11 @@ pub(crate) extern "system" fn wait(
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_precise(limit);
         TIMEOUT
     } else {
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            sleep_precise(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
@@ -221,6 +221,69 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+/// High-precision frame pacing sleep: uses a Windows high-resolution waitable
+/// timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for the bulk of `dur` and a
+/// sub-millisecond spin-tail so 33.333 ms (30 FPS) frames hit exact cadence
+/// without 1-15 ms `std::thread::sleep` overshoot.
+fn sleep_precise(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+            SetWaitableTimer, WaitForSingleObject,
+        };
+        const TIMER_ALL_ACCESS: u32 = 0x1F0003;
+        const SPIN_TAIL: Duration = Duration::from_micros(800);
+        let deadline = Instant::now() + dur;
+        if dur > SPIN_TAIL {
+            let sleep_for = dur - SPIN_TAIL;
+            // SAFETY: thread-local high-resolution waitable timer handle.
+            thread_local! {
+                static TIMER: std::cell::Cell<HANDLE> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+            }
+            let h = TIMER.with(|cell| {
+                let mut h = cell.get();
+                if h.is_null() {
+                    h = unsafe {
+                        CreateWaitableTimerExW(
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                            TIMER_ALL_ACCESS,
+                        )
+                    };
+                    if !h.is_null() {
+                        cell.set(h);
+                    }
+                }
+                h
+            });
+            if !h.is_null() {
+                // Negative relative due time in 100 ns intervals.
+                let due = -((sleep_for.as_nanos() / 100).max(1) as i64);
+                let ok = unsafe { SetWaitableTimer(h, &due, 0, None, std::ptr::null(), 0) };
+                if ok != 0 {
+                    unsafe { WaitForSingleObject(h, INFINITE) };
+                } else {
+                    let _ = CloseHandle;
+                    std::thread::sleep(sleep_for);
+                }
+            } else {
+                std::thread::sleep(sleep_for);
+            }
+        }
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    }
+    #[cfg(not(windows))]
+    std::thread::sleep(dur);
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame

@@ -616,6 +616,21 @@ fn pool_most() -> Option<usize> {
     *MOST.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_POOL").ok().and_then(|v| v.trim().parse().ok()))
 }
 
+/// Drops idle card-step lists (and their 4 MiB buffers + command allocators)
+/// down to `keep` under host memory pressure.
+pub(super) fn trim_pool(keep: usize) {
+    let dropped: Vec<Own> = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() <= keep {
+            return;
+        }
+        pool.drain(keep..).collect()
+    };
+    if !dropped.is_empty() {
+        super::drop_async(dropped);
+    }
+}
+
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -750,19 +765,29 @@ mod late {
     }
 
     fn learn(from: usize, to: usize, by: &str) {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = pages.get_or_insert_with(Default::default);
-        for page in from / PAGE..to.div_ceil(PAGE) {
-            if pages.insert(page) {
-                COUNTS[3].fetch_add(1, Ordering::Relaxed);
-                tracing::info!(
-                    page = format_args!("{:#x}", page * PAGE),
-                    fill = format_args!("{from:#x}+{:#x}", to - from),
-                    by,
-                    "card steps: the title wrote a constant buffer after the submission that reads it was sent; fills \
-                     there wait from now on"
-                );
+        let mut any_new = false;
+        {
+            let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            let pages = pages.get_or_insert_with(Default::default);
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                if pages.insert(page) {
+                    any_new = true;
+                    COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        page = format_args!("{:#x}", page * PAGE),
+                        fill = format_args!("{from:#x}+{:#x}", to - from),
+                        by,
+                        "card steps: the title wrote a constant buffer after the submission that reads it was sent; fills \
+                         there wait from now on"
+                    );
+                }
             }
+        }
+        // Promote private late-written constant pages to Xbox-style in-place
+        // unified memory so subsequent draws read live CPU writes directly on
+        // the GPU with zero `Step::Fill` and zero 20+ ms GPU-drain settles.
+        if any_new && crate::port_cbv::in_place_on() {
+            let _ = crate::inplace::promote_late_cbv(from, to);
         }
     }
 }

@@ -122,15 +122,14 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    // On 32 GiB Windows hosts with a modest pagefile, `available_commit` often
-    // hovers around 1.2-2.0 GiB while 6+ GiB physical RAM is free and live
-    // texture staging is only ~80 MiB. Only latch pressure when truly tight
-    // (<= 2 GiB physical or <= 768 MiB commit) so highway texture streaming is
-    // never permanently throttled to 16 MiB/frame.
+    // Latch pressure only when genuinely short on RAM/commit (<= 2 GiB free
+    // physical or <= 1.5 GiB commit) so a 32 GiB host running GTA 6 at ~3 GiB
+    // free physical RAM does not permanently throttle texture streaming or
+    // destroy its active command-list pools every second.
     if was {
-        physical < 3072 * MIB || commit < 1280 * MIB
+        physical < 3584 * MIB || commit < 2560 * MIB
     } else {
-        physical <= 2048 * MIB || commit <= 768 * MIB
+        physical <= 2048 * MIB || commit <= 1536 * MIB
     }
 }
 
@@ -173,14 +172,16 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 512 MiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit or physical headroom is critically low (< 1 GiB) or
+/// an allocation just failed with `E_OUTOFMEMORY`, requiring emergency trimming.
 pub(crate) fn critical_commit() -> bool {
     if !on() {
         return false;
     }
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 512 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || sample_commit(now) < 1024 * MIB
+        || HEADROOM.load(Ordering::Relaxed) < 1024 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -216,12 +217,12 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 768 * MIB));
+        assert!(next_pressure(false, 12 * GIB, 1536 * MIB));
         assert!(next_pressure(false, 2048 * MIB, 16 * GIB));
-        assert!(next_pressure(true, 2560 * MIB, 4 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 1024 * MIB));
-        assert!(!next_pressure(true, 3072 * MIB, 1280 * MIB));
-        assert!(!next_pressure(false, 6 * GIB, 1361 * MIB));
+        assert!(next_pressure(true, 3072 * MIB, 8 * GIB));
+        assert!(next_pressure(true, 8 * GIB, 2048 * MIB));
+        assert!(!next_pressure(true, 3584 * MIB, 2560 * MIB));
+        assert!(!next_pressure(false, 3 * GIB, 2 * GIB));
     }
 
     #[test]

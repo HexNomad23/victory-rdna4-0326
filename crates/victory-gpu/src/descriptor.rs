@@ -399,16 +399,11 @@ pub(crate) fn sync_heaps() {
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
-        // since: a shader may pick them by index. Drain at most ONCE per frame
-        // (not 15x/frame!) and pre-filter tabled slots before waking workers.
-        static LAST_BEFORE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        // since: a shader may pick them by index. `HostHeap::copied_before`
+        // guards itself per-heap (`self.last_before_frame`), so every view
+        // heap drains once per frame instead of sharing a single global latch.
         let (pages_a_job, records_a_job) = sync_jobs();
-        let before = if LAST_BEFORE_FRAME.load(Relaxed) != frame {
-            LAST_BEFORE_FRAME.store(frame, Relaxed);
-            host.copied_before(frame)
-        } else {
-            Vec::new()
-        };
+        let before = host.copied_before(frame);
         if !before.is_empty() {
             let phase = crate::timeline::span("the heaps' records: those that waited");
             let total_before = before.len() as u64;
@@ -472,18 +467,22 @@ pub(crate) fn sync_heaps() {
             (parts, taken_in_check) = crate::port_descriptors::plan_parts(start, end, step, mirrored_count, &runs, &pages, crate::watch::PAGE);
         } else {
             // Sampler heaps are mirrored directly by `create_sampler` /
-            // `copy_simple`; polling `written.take()` on them every submission
-            // serializes `victory-heap-sync` behind `victory-submit`'s
-            // `Asking::hold_all()` for zero new samplers. Check them every 64
-            // frames as a safety net.
+            // `copy_simple`; poll `written.take()` per sampler heap every 8
+            // frames as a safety net without starving multiple sampler heaps.
             let check_samplers = !heap.samplers() || {
-                static LAST_SAMPLER_CHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-                let prev = LAST_SAMPLER_CHECK.load(std::sync::atomic::Ordering::Relaxed);
-                if prev == u64::MAX || frame >= prev.saturating_add(64) {
-                    LAST_SAMPLER_CHECK.store(frame, std::sync::atomic::Ordering::Relaxed);
-                    true
-                } else {
-                    false
+                static LAST_SAMPLER_CHECKS: std::sync::Mutex<Vec<(u64, u64)>> =
+                    std::sync::Mutex::new(Vec::new());
+                let mut seen = LAST_SAMPLER_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+                match seen.iter_mut().find(|(addr, _)| *addr == start) {
+                    Some((_, prev)) if frame < prev.saturating_add(8) => false,
+                    Some((_, prev)) => {
+                        *prev = frame;
+                        true
+                    }
+                    None => {
+                        seen.push((start, frame));
+                        true
+                    }
                 }
             };
             if check_samplers {

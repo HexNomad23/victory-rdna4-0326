@@ -182,6 +182,136 @@ pub(crate) fn gone(window: bool, bytes: u64) {
     STATS[at + 1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// On-demand 64 KiB in-place Unified Memory pages promoted when
+/// `card_steps::late` detects a private constant buffer written by the title's
+/// CPU after submission (matching Xbox Series X unified memory semantics so
+/// draws see live CPU updates with zero GPU-drain stalls and zero deformation).
+struct LateCbv {
+    start: u64,
+    end: u64,
+    placed: Placed,
+}
+
+// SAFETY: D3D12 heaps and placed buffer resources are free-threaded.
+unsafe impl Send for LateCbv {}
+// SAFETY: as above.
+unsafe impl Sync for LateCbv {}
+
+static LATE_CBV: std::sync::RwLock<Vec<LateCbv>> = std::sync::RwLock::new(Vec::new());
+static LATE_CBV_COUNT: AtomicU64 = AtomicU64::new(0);
+static LATE_CBV_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn update_late_cbv_bounds(entries: &[LateCbv]) {
+    let min = entries.iter().map(|e| e.start).min().unwrap_or(0);
+    let max = entries.iter().map(|e| e.end).max().unwrap_or(0);
+    LATE_CBV_BOUNDS[0].store(min, Ordering::Release);
+    LATE_CBV_BOUNDS[1].store(max, Ordering::Release);
+    LATE_CBV_COUNT.store(entries.len() as u64, Ordering::Release);
+}
+
+/// Promotes the 64 KiB private committed memory pages covering `[from, to)` to
+/// an in-place D3D12 heap (`OpenExistingHeapFromAddress1`) so `port_cbv` binds
+/// them directly without CPU snapshot fills or GPU-drain stalls.
+pub(crate) fn promote_late_cbv(from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    let at = (from & !(K64 - 1)) as u64;
+    let end = to.next_multiple_of(K64) as u64;
+    let bytes = end - at;
+    // Cap at 4 MiB total (64 x 64 KiB pages) so we only ever pin tiny late-written CBV pages.
+    if bytes > (1 << 20) || LATE_CBV_COUNT.load(Ordering::Acquire) >= 64 {
+        return false;
+    }
+    // View/section memory is owned by `port.rs` or remappable; only promote private memory.
+    if cover(at as usize, bytes as usize) != Cover::None {
+        return false;
+    }
+    {
+        let map = LATE_CBV.read().unwrap_or_else(|e| e.into_inner());
+        if map.iter().any(|e| e.start <= at && end <= e.end) {
+            return true;
+        }
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let Ok(placed) = place_part(&host.device, at, bytes) else {
+        return false;
+    };
+    {
+        let mut map = LATE_CBV.write().unwrap_or_else(|e| e.into_inner());
+        if map.iter().any(|e| e.start <= at && end <= e.end) {
+            return true;
+        }
+        map.push(LateCbv { start: at, end, placed });
+        update_late_cbv_bounds(&map);
+    }
+    crate::shadow::note_in_place_promoted();
+    tracing::info!(
+        start = format_args!("{at:#x}"),
+        bytes,
+        "late-written constant buffer promoted to in-place unified memory (zero GPU drain)"
+    );
+    true
+}
+
+/// Runs `f(&buffer, offset, width)` if `[address, address + len)` lies inside a
+/// promoted late-written constant buffer page.
+#[inline]
+pub(crate) fn with_late_cbv<R>(
+    address: u64,
+    len: u64,
+    f: impl FnOnce(&ID3D12Resource, u64, u64) -> R,
+) -> Option<R> {
+    if LATE_CBV_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let end = address.checked_add(len.max(1))?;
+    let min = LATE_CBV_BOUNDS[0].load(Ordering::Acquire);
+    let max = LATE_CBV_BOUNDS[1].load(Ordering::Acquire);
+    if address < min || end > max {
+        return None;
+    }
+    let map = LATE_CBV.read().unwrap_or_else(|e| e.into_inner());
+    let entry = map.iter().find(|e| address >= e.start && end <= e.end)?;
+    let offset = (address - entry.start) + entry.placed.bias;
+    let width = entry.end - entry.start;
+    Some(f(&entry.placed.buffer, offset, width))
+}
+
+fn forget_late_cbv(at: usize, len: usize) {
+    if len == 0 || LATE_CBV_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let lo = at as u64;
+    let hi = (at.saturating_add(len)) as u64;
+    let min = LATE_CBV_BOUNDS[0].load(Ordering::Acquire);
+    let max = LATE_CBV_BOUNDS[1].load(Ordering::Acquire);
+    if hi <= min || lo >= max {
+        return;
+    }
+    let mut dropped = Vec::new();
+    {
+        let mut map = LATE_CBV.write().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < map.len() {
+            if map[i].end > lo && map[i].start < hi {
+                dropped.push(map.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if !dropped.is_empty() {
+            update_late_cbv_bounds(&map);
+        }
+    }
+    if !dropped.is_empty() {
+        crate::shadow::note_in_place_promoted();
+        crate::host::retire(dropped);
+    }
+}
+
 /// Title memory `[at, at + len)` is about to show something else, or the
 /// title is about to decommit, free or protect it: what is in place there
 /// is let go (the tables forget it; its heap goes when the last list and
@@ -191,6 +321,7 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
+    forget_late_cbv(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }

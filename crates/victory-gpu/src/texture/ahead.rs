@@ -32,10 +32,10 @@ pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
-const MOST: u64 = 128 << 20;
-/// Bytes and textures of one submission at most (2 MiB / 8 textures keeps
-/// copy-queue latency under ~1 ms so `flip_now()` fires immediately).
-const BATCH: (u64, usize) = (2 << 20, 8);
+const MOST: u64 = 192 << 20;
+/// Bytes and textures of one submission at most (4 MiB / 16 textures doubles
+/// copy-queue throughput while keeping latency ~1 ms so `flip_now()` fires fast).
+const BATCH: (u64, usize) = (4 << 20, 16);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {

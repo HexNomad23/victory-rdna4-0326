@@ -3220,17 +3220,21 @@ impl HostHeap {
         } else {
             0
         };
-        let batched = TEXTURE_QUEUE_BATCH.with(|b| {
-            let mut b = b.borrow_mut();
-            if let Some((id, ops)) = b.as_mut()
-                && *id == self.id
-            {
-                ops.push((index, add, frame, due, seen));
-                true
-            } else {
-                false
-            }
-        });
+        // Only batch `Written` (`add == true`); send `Remove` immediately while
+        // still holding `self.made.lock(index)` so a buffered `Remove` can
+        // never overtake a concurrent `CreateShaderResourceView` -> `Written`.
+        let batched = add
+            && TEXTURE_QUEUE_BATCH.with(|b| {
+                let mut b = b.borrow_mut();
+                if let Some((id, ops)) = b.as_mut()
+                    && *id == self.id
+                {
+                    ops.push((index, add, frame, due, seen));
+                    true
+                } else {
+                    false
+                }
+            });
         if batched {
             return;
         }
@@ -3405,26 +3409,55 @@ impl HostHeap {
     }
 
     /// Gives back a batch of `(first, n)` dynamic slot ranges under a single
-    /// lock acquisition.
+    /// lock acquisition and releases any COM buffers pinned in `self.kept` for
+    /// those dynamic slots (called after the owning list's GPU work landed).
     pub(crate) fn release_many(&self, ranges: impl Iterator<Item = (u32, u32)>) {
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let mut total = 0u32;
-        let mut any = false;
-        for (first, n) in ranges {
-            let Some(at) = first.checked_sub(self.count) else {
-                continue;
-            };
-            let end = at.saturating_add(n).min(self.dynamic) as usize;
-            if (at as usize) < end {
-                total += guard.1.clear_range(at as usize, end);
-                any = true;
+        use std::sync::atomic::Ordering::Release;
+        let mut to_clear: Vec<(u32, u32)> = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut total = 0u32;
+            let mut any = false;
+            for (first, n) in ranges {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if (at as usize) < end {
+                    total += guard.1.clear_range(at as usize, end);
+                    any = true;
+                    to_clear.push((first, (end - at as usize) as u32));
+                }
+            }
+            if any {
+                if total > 0 {
+                    self.free.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        if any {
-            if total > 0 {
-                self.free.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+        // Clear any COM refs pinned by `constant_at` / `raw_uav_at` on those
+        // released dynamic slots so dead scratch chunks and loose windows can
+        // be reclaimed by `shadow::let_go_idle()` and `sweep()`.
+        let mut released: Vec<ID3D12Resource> = Vec::new();
+        for (first, n) in to_clear {
+            let start = first as usize;
+            let end = start.saturating_add(n as usize).min(self.kept.len());
+            for idx in start..end {
+                if self.kept_raw.get(idx).is_some_and(|r| r.load(std::sync::atomic::Ordering::Acquire) == 0) {
+                    continue;
+                }
+                let mut slot = self.kept[idx].lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(old) = slot.take() {
+                    released.push(old);
+                }
+                if let Some(raw) = self.kept_raw.get(idx) {
+                    raw.store(0, Release);
+                }
             }
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !released.is_empty() {
+            crate::host::retire_resources_batch(released);
         }
     }
 
@@ -3844,8 +3877,9 @@ impl HostHeap {
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
-    /// Keeps `resource` alive for slot `index` without cloning (AddRef/Release)
-    /// when the slot already holds the same underlying COM pointer.
+    /// Keeps `resource` alive for slot `index` without locking or cloning when
+    /// the slot already holds the same underlying COM pointer (callers serialize
+    /// per-slot via `self.made.lock(index)` or exclusive dynamic-slot ownership).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
         use std::sync::atomic::Ordering::{Acquire, Release};
         use windows::core::Interface;

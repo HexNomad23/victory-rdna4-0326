@@ -2547,7 +2547,7 @@ impl State {
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(8)
             });
-            PASS_BUDGET.set(Some((ms, 128 << 20, false)));
+            PASS_BUDGET.set(Some((ms, 256 << 20, false)));
         }
         self.heap_textures(list, heap, host);
         if bounded {
@@ -2592,7 +2592,7 @@ impl State {
             // What a bake may read must be there now: up to 2 GiB.
             Some((left, 2 << 30))
         } else if first && early_ms > 0 {
-            Some((early_ms, 128 << 20))
+            Some((early_ms, 256 << 20))
         } else {
             None
         };
@@ -2966,7 +2966,7 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if only { 0 } else if baking { 1 << 16 } else { 2048 });
+        let (mut due, census) = host.texture_slots_due(frame, if only { 0 } else if baking { 1 << 16 } else { 8192 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking && !only {
@@ -3058,7 +3058,7 @@ impl State {
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let bytes_at_most = if required || asked.is_some() {
+        let bytes_at_most = if required || (asked.is_some() && !crate::residency::critical_commit()) {
             bytes_at_most
         } else {
             crate::residency::prefetch_limit(
@@ -3421,7 +3421,7 @@ impl State {
             // title mapped: again in 120 frames, as before).
             let again = match partly {
                 Some(mapped) => Some((frame + 1, mapped)),
-                None => (!whole).then_some((frame + 120, 0)),
+                None => (!whole).then_some((frame + 4, 0)),
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
@@ -4148,11 +4148,13 @@ impl State {
 
     /// Whether CBV-bearing tables whose CBVs all point to in-place title memory
     /// can be bound directly from the title's own descriptor heap under
-    /// `VICTORY_PORT_CBV=1` (`VICTORY_PORT_CBV_DIRECT=0` disables).
+    /// `VICTORY_PORT_CBV=1` (opt-in `VICTORY_PORT_CBV_DIRECT=1`; off by default
+    /// because ring-allocated per-draw descriptor tables can be overwritten by
+    /// later frames while still in flight).
     fn port_cbv_direct() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         crate::port_cbv::in_place_on()
-            && *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CBV_DIRECT").is_none_or(|v| v != "0"))
+            && *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CBV_DIRECT").is_some_and(|v| v == "1"))
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4190,6 +4192,7 @@ impl State {
                         .host()
                         .is_some_and(|host| group.needs_snapshot(heap, host.count(), table));
                     let can_direct_cbv = !capped
+                        && !list.has_placed()
                         && group.has_cbv
                         && cbv_direct
                         && group.indexed.is_empty()
