@@ -405,13 +405,12 @@ static BAKE_SOURCED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Last frame on which `early_textures()` claimed / completed its per-frame
-/// pass (along with the heap pointer and `texture_news().0` write counter at
-/// completion) so `heap_buffers()` only skips `heap_textures()` when the pass
-/// actually completed on the same heap with zero new mid-frame descriptor writes.
+/// pass (along with the heap pointer at completion) so `heap_buffers()` only
+/// skips a duplicate full `heap_textures()` pass when `early_textures()`
+/// actually completed on the same heap this frame.
 static EARLY_TEXTURES_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static EARLY_TEXTURES_DONE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static EARLY_TEXTURES_DONE_HEAP: AtomicU64 = AtomicU64::new(0);
-static EARLY_TEXTURES_DONE_WRITES: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Whether a buffer range a shader names through an unordered access view
 /// is given to shaders as written (snapshot before the submission, compare
@@ -2622,17 +2621,15 @@ impl State {
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
         // Avoid running a second full `heap_textures()` pass inside
-        // `heap_buffers()` ONLY when `early_textures()` has already COMPLETED
-        // this frame on the SAME heap AND no new texture descriptor writes
-        // arrived mid-frame since it finished; otherwise run bounded
-        // `heap_textures()` so mid-frame writes never stall for +33 ms.
+        // `heap_buffers()` when `early_textures()` has already COMPLETED
+        // this frame on the SAME heap: flush completed async copy-queue flips
+        // (`<= 1 ms`) without burning another 6-10 ms on `victory-list`.
         let prev_budget = PASS_BUDGET.get();
         let host_ptr = std::ptr::from_ref(host) as u64;
         let early_fresh = frame > 60
             && prev_budget.is_none()
             && EARLY_TEXTURES_DONE_FRAME.load(Ordering::Acquire) == frame
-            && EARLY_TEXTURES_DONE_HEAP.load(Ordering::Relaxed) == host_ptr
-            && EARLY_TEXTURES_DONE_WRITES.load(Ordering::Relaxed) == host.texture_news().0;
+            && EARLY_TEXTURES_DONE_HEAP.load(Ordering::Relaxed) == host_ptr;
         if early_fresh {
             host.texture_slots_flip_until(Some(std::time::Instant::now() + std::time::Duration::from_millis(1)));
         } else {
@@ -2769,7 +2766,6 @@ impl State {
         PASS_SOURCES.set(None);
         if first {
             EARLY_TEXTURES_DONE_HEAP.store(std::ptr::from_ref(host) as u64, Ordering::Relaxed);
-            EARLY_TEXTURES_DONE_WRITES.store(host.texture_news().0, Ordering::Relaxed);
             EARLY_TEXTURES_DONE_FRAME.store(frame, Ordering::Release);
         }
         if let Some(sources) = &sources {

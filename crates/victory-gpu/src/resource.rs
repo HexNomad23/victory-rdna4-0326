@@ -2784,11 +2784,17 @@ pub(crate) fn ready_for_view(this: This, first: u32) -> bool {
     } else {
         0
     };
+    let max_mip = first.max(over_cap(&r.desc));
     let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(host, _)| {
         host.upload_ready()
             && (host.base == 0 || host.base <= need)
-            && host.uploaded_from.load(std::sync::atomic::Ordering::Acquire) <= need
+            && (!host.filled
+                || (host.flags & 0x7) != 0
+                || {
+                    let from = host.uploaded_from.load(std::sync::atomic::Ordering::Acquire);
+                    from != u32::MAX && (first == 0 || from <= max_mip)
+                })
     })
 }
 
