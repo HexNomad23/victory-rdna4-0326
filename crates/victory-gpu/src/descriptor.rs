@@ -1028,6 +1028,22 @@ pub(crate) fn for_each_view_heap(mut f: impl FnMut(&host::HostHeap)) {
     }
 }
 
+/// Runs `f` on the primary shader-visible view heap (diagnostics helper).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<T> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `heaps` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            return Some(f(host));
+        }
+    }
+    None
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.
@@ -1701,35 +1717,50 @@ fn wait_for(resource: usize, handle: u64) {
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
-            // Only if the slot still holds a view of that texture: the
-            // title may have written it since (and a view of another
-            // texture without a host copy must go on waiting).
-            // (Looked up first: the handle is read only while its heap is
-            // there.)
-            // (The heap stays while the lock is held: `mirror`.)
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
-                continue;
-            };
-            // SAFETY: a registered heap, live while the lock is held.
-            let heap = unsafe { &*(at as *const Heap) };
-            let Some(index) = heap.index(handle) else {
-                continue;
-            };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
-                _ => false,
-            };
-            if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+    if made.is_empty() {
+        return;
+    }
+    let mut pending: Vec<(usize, u64)> = Vec::new();
+    {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        for resource in made {
+            if let Some(handles) = waiting.remove(&resource) {
+                for handle in handles {
+                    pending.push((resource, handle));
+                }
             }
         }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    // Hold `SHADER_HEAPS` read-lock once for the whole batch (and fan out on
+    // the view-mirroring pool when a streaming burst resolves many slots).
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mirror_one = |i: usize| {
+        let (resource, handle) = pending[i];
+        let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+            return;
+        };
+        // SAFETY: a registered heap, live while `heaps` read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(index) = heap.index(handle) else {
+            return;
+        };
+        let same = match view(handle) {
+            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+            _ => false,
+        };
+        if same && let Some(Some(host)) = heap.host.get() {
+            host.mirror(index, handle, true);
+        }
+    };
+    if pending.len() < 16 {
+        for i in 0..pending.len() {
+            mirror_one(i);
+        }
+    } else {
+        crate::land::each_view(true, pending.len(), &mirror_one);
     }
 }
 

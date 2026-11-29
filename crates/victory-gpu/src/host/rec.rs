@@ -36,6 +36,7 @@ struct Held {
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
     keys: BarrierKeys,
     has_global_uav: bool,
+    pending_global: Option<D3D12_GLOBAL_BARRIER>,
 }
 
 /// Index only the resource identities that the original `named` check
@@ -88,6 +89,47 @@ impl Held {
         self.barriers.clear();
         self.keys.clear();
         self.has_global_uav = false;
+        self.pending_global = None;
+    }
+}
+
+#[inline]
+fn merge_sync(a: D3D12_BARRIER_SYNC, b: D3D12_BARRIER_SYNC) -> D3D12_BARRIER_SYNC {
+    if a == D3D12_BARRIER_SYNC_ALL || b == D3D12_BARRIER_SYNC_ALL {
+        D3D12_BARRIER_SYNC_ALL
+    } else {
+        D3D12_BARRIER_SYNC(a.0 | b.0)
+    }
+}
+
+#[inline]
+fn merge_access(a: D3D12_BARRIER_ACCESS, b: D3D12_BARRIER_ACCESS) -> D3D12_BARRIER_ACCESS {
+    if a == D3D12_BARRIER_ACCESS_NO_ACCESS {
+        b
+    } else if b == D3D12_BARRIER_ACCESS_NO_ACCESS {
+        a
+    } else if a == D3D12_BARRIER_ACCESS_COMMON || b == D3D12_BARRIER_ACCESS_COMMON {
+        D3D12_BARRIER_ACCESS_COMMON
+    } else {
+        D3D12_BARRIER_ACCESS(a.0 | b.0)
+    }
+}
+
+/// Ensures a `D3D12_GLOBAL_BARRIER` satisfies the D3D12 Enhanced Barriers spec:
+/// `D3D12_BARRIER_ACCESS_COMMON` is only legal on a global barrier when paired
+/// with `SYNC_ALL` + `ACCESS_COMMON` on both sides (otherwise `Close()` fails
+/// with `E_INVALIDARG`).
+#[inline]
+fn sanitize_global(gb: D3D12_GLOBAL_BARRIER) -> D3D12_GLOBAL_BARRIER {
+    if gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON || gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON {
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        }
+    } else {
+        gb
     }
 }
 
@@ -115,7 +157,12 @@ impl Rec {
             list,
             list7,
             any: AtomicBool::new(false),
-            held: Mutex::new(Held { barriers: Vec::new(), keys: BarrierKeys::new(), has_global_uav: false }),
+            held: Mutex::new(Held {
+                barriers: Vec::new(),
+                keys: BarrierKeys::new(),
+                has_global_uav: false,
+                pending_global: None,
+            }),
         }
     }
 
@@ -126,6 +173,15 @@ impl Rec {
     #[inline(always)]
     pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
         &self.list
+    }
+
+    /// Flushes any held legacy or Enhanced Barriers before executing commands
+    /// through cached secondary interfaces (such as `ID3D12GraphicsCommandList6::DispatchMesh`).
+    #[inline(always)]
+    pub(crate) fn flush_pending(&self) {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -156,9 +212,7 @@ impl Rec {
             .any(|r| held.keys.contains(r))
         {
             // SAFETY: as in `flush`.
-            unsafe { self.list.ResourceBarrier(&held.barriers) };
-            held.clear();
-            STATS[1].fetch_add(1, Relaxed);
+            unsafe { self.emit_held(&mut held) };
         }
         // SAFETY: a plain copy of the descriptions; nothing is released
         // through them (their pointers are borrowed, `ManuallyDrop`).
@@ -181,10 +235,11 @@ impl Rec {
         self.any.store(true, Relaxed);
     }
 
-    /// Records an Enhanced `D3D12_GLOBAL_BARRIER` after flushing any pending
-    /// legacy barriers so barrier order is preserved. Returns `false` if the
-    /// host device does not support Enhanced Barriers (caller falls back to
-    /// legacy `UAV_BARRIER`).
+    /// Records or coalesces an Enhanced `D3D12_GLOBAL_BARRIER`. Consecutive
+    /// global barriers with no intervening GPU work coalesce into one
+    /// `list7.Barrier` call by widening their Sync/Access scopes, and flush
+    /// together with held texture barriers right before GPU execution. Returns
+    /// `false` if the host device does not support Enhanced Barriers.
     ///
     /// # Safety
     /// An open command list.
@@ -211,33 +266,74 @@ impl Rec {
         let Some(list7) = &self.list7 else {
             return false;
         };
-        if self.any.load(Relaxed) {
-            self.flush();
+        let barrier = sanitize_global(barrier);
+        if !on() {
+            if self.any.load(Relaxed) {
+                self.flush();
+            }
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &barrier,
+                },
+            };
+            // SAFETY: an open list7 and live stack barrier descriptor.
+            unsafe { list7.Barrier(&[group]) };
+            return true;
         }
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pGlobalBarriers: &barrier,
-            },
-        };
-        // SAFETY: an open list7 and live stack barrier descriptors.
-        unsafe { list7.Barrier(&[group]) };
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.pending_global = Some(match held.pending_global {
+            Some(prev) => sanitize_global(D3D12_GLOBAL_BARRIER {
+                SyncBefore: merge_sync(prev.SyncBefore, barrier.SyncBefore),
+                SyncAfter: merge_sync(prev.SyncAfter, barrier.SyncAfter),
+                AccessBefore: merge_access(prev.AccessBefore, barrier.AccessBefore),
+                AccessAfter: merge_access(prev.AccessAfter, barrier.AccessAfter),
+            }),
+            None => barrier,
+        });
+        STATS[0].fetch_add(1, Relaxed);
+        self.any.store(true, Relaxed);
         true
+    }
+
+    /// Emits any held legacy and/or Enhanced Global barriers in one batch each.
+    ///
+    /// # Safety
+    /// An open command list with live resources.
+    unsafe fn emit_held(&self, held: &mut Held) {
+        if !held.barriers.is_empty() {
+            // SAFETY: the barriers were asked for on this open list, in order;
+            // their resources are alive (`Held`).
+            unsafe { self.list.ResourceBarrier(&held.barriers) };
+            STATS[1].fetch_add(1, Relaxed);
+        }
+        if let Some(gb) = held.pending_global.take()
+            && let Some(list7) = &self.list7
+        {
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &gb,
+                },
+            };
+            // SAFETY: an open list7 and live stack barrier descriptor.
+            unsafe { list7.Barrier(&[group]) };
+            STATS[1].fetch_add(1, Relaxed);
+        }
+        held.clear();
     }
 
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
-        if held.barriers.is_empty() {
+        if held.barriers.is_empty() && held.pending_global.is_none() {
             return;
         }
-        // SAFETY: the barriers were asked for on this open list, in order;
-        // their resources are alive (`Held`).
-        unsafe { self.list.ResourceBarrier(&held.barriers) };
-        held.clear();
-        STATS[1].fetch_add(1, Relaxed);
+        // SAFETY: the barriers were asked for on this open list, in order.
+        unsafe { self.emit_held(&mut held) };
     }
 }
 
@@ -282,7 +378,109 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::BarrierKeys;
+    use super::*;
+
+    #[test]
+    fn d3d12_global_barrier_validation() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let cases: [(&str, D3D12_GLOBAL_BARRIER); 9] = [
+            ("all_common", D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            }),
+            ("placed_all_gb_common", D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            }),
+            ("placed_all_gb_writes", D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0),
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            }),
+            ("placed_all_gb_sync_all_writes", D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0),
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            }),
+            ("placed_after_gb", D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+            }),
+            ("merged_placed", D3D12_GLOBAL_BARRIER {
+                SyncBefore: merge_sync(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY),
+                SyncAfter: merge_sync(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL_SHADING),
+                AccessBefore: merge_access(D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST),
+                AccessAfter: merge_access(D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_CONSTANT_BUFFER),
+            }),
+            ("merged_uav_and_all", D3D12_GLOBAL_BARRIER {
+                SyncBefore: merge_sync(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_ALL),
+                SyncAfter: merge_sync(D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_SYNC_COPY),
+                AccessBefore: merge_access(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON),
+                AccessAfter: merge_access(D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+            }),
+            ("merged_uav_and_vb", D3D12_GLOBAL_BARRIER {
+                SyncBefore: merge_sync(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY),
+                SyncAfter: merge_sync(
+                    D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                ),
+                AccessBefore: merge_access(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST),
+                AccessAfter: merge_access(
+                    D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0),
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                ),
+            }),
+            ("write_to_common_narrow", D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(
+                    D3D12_BARRIER_SYNC_ALL_SHADING.0
+                        | D3D12_BARRIER_SYNC_COPY.0
+                        | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+                ),
+                SyncAfter: D3D12_BARRIER_SYNC(
+                    D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                        | D3D12_BARRIER_SYNC_ALL_SHADING.0
+                        | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+                        | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0
+                        | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+                        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                        | D3D12_BARRIER_SYNC_COPY.0,
+                ),
+                AccessBefore: D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+                ),
+                AccessAfter: D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                        | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+                        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+                ),
+            }),
+        ];
+        for (label, gb) in cases {
+            let list = host.new_list().unwrap();
+            let ok = unsafe { list.list.global_barrier(gb) };
+            let res = unsafe { list.list.Close() };
+            assert!(res.is_ok(), "CASE {label} (ok={ok}) failed Close(): {res:?}");
+        }
+    }
 
     /// Reference batching: unnamed barriers never conflict. An incoming call
     /// is compared only with the prior batch, not with itself.

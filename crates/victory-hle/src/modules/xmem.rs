@@ -1804,7 +1804,10 @@ fn asked_threads() -> Option<usize> {
     static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
         match std::env::var("VICTORY_MAP_THREADS") {
             Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
+            // Default to 1 so XMemMapPhysicalPagesScatter and map_aliases take
+            // their coalesced, unchanged-skipping fast paths instead of exploding
+            // 4 MiB streaming blocks into 64x individual 64 KiB VAD/GUARDS locks.
+            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 32)),
         }
     });
     *ASKED

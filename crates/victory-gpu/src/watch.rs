@@ -417,6 +417,14 @@ impl Ahead {
     }
 }
 
+/// Shared read guard over the write-watch [`Journal`], held across a batch of
+/// [`nothing_new_with`] checks to eliminate per-span cross-core `RwLock` bounces.
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+pub(crate) fn journal_read() -> JournalRead {
+    JournalRead(journal())
+}
+
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
         return j;
@@ -1528,7 +1536,16 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+///
+/// Reuses a caller-held [`JournalRead`] guard across many spans.
+pub(crate) fn nothing_new_with(
+    j: &JournalRead,
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[u64],
+    ranged: u64,
+) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
@@ -1542,11 +1559,10 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    let j = journal();
-    if !known && !j.ahead.holds(first, last) {
+    if !known && !j.0.ahead.holds(first, last) {
         return false;
     }
-    j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    j.0.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {

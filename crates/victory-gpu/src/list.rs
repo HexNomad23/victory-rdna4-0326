@@ -852,13 +852,13 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
+            let (texture, before, after) = list.transition_legal(b.first, wanted)?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(after),
             })
         }
         1 => Some(Barrier {
@@ -956,18 +956,38 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 if before == after && before != 0 {
                     continue;
                 }
-                let writes = (before & BUFFER_WRITE_STATES) != 0 || (after & BUFFER_WRITE_STATES) != 0 || before == 0;
+                if before == 0 && (after & BUFFER_WRITE_STATES) == 0 {
+                    // COMMON -> READ-ONLY (implicit promotion in D3D12): if this
+                    // list has not recorded any GPU buffer write yet, prior lists
+                    // already flushed at ExecuteCommandLists -> safe no-op!
+                    if !list.has_buf_gpu_written() {
+                        continue;
+                    }
+                    need_buf_global = true;
+                    if after == 0 {
+                        buf_full_sync = true;
+                    } else {
+                        buf_before_mask |= BUFFER_WRITE_STATES;
+                        buf_after_mask |= after;
+                    }
+                    continue;
+                }
+                let writes = (before & BUFFER_WRITE_STATES) != 0 || (after & BUFFER_WRITE_STATES) != 0;
                 if !writes {
                     continue;
                 }
-                if (before & BUFFER_NON_UAV_STATES) != 0 || (after & BUFFER_NON_UAV_STATES) != 0 || before == 0 {
+                if (before & BUFFER_NON_UAV_STATES) != 0
+                    || (after & BUFFER_NON_UAV_STATES) != 0
+                    || before == 0
+                    || after == 0
+                {
                     need_buf_global = true;
-                    if before == 0 || after == 0 {
-                        buf_full_sync = true;
-                    } else {
-                        buf_before_mask |= before;
-                        buf_after_mask |= after;
-                    }
+                    // Avoid full ALL/COMMON drains (which stall ROP/RT/Depth on
+                    // RDNA 4): map COMMON on a buffer transition to explicit
+                    // buffer reader/writer scopes!
+                    const ALL_BUFFER_READ_WRITE: u32 = 0x1 | 0x2 | 0x8 | 0x40 | 0x80 | 0x200 | 0x800;
+                    buf_before_mask |= if before == 0 { ALL_BUFFER_READ_WRITE } else { before };
+                    buf_after_mask |= if after == 0 { ALL_BUFFER_READ_WRITE } else { after };
                 } else {
                     need_buf_uav = true;
                 }
@@ -1670,7 +1690,7 @@ extern "system" fn clear_rtv(
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
+                list.list.barriers(&[crate::host::transition(
                     texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),

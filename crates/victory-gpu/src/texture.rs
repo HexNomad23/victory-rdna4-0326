@@ -445,23 +445,71 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left).
+/// Process-wide reuse pool for large (`> 2 MiB`) texture read buffers so worker
+/// threads never hit `VirtualAlloc` + zero-faults + `VirtualFree` (`shrink_to_fit`)
+/// per texture — eliminating Windows kernel `AddressCreationLock` (VAD lock) & TLB
+/// shootdown death spirals against `xmem` remapping while keeping total RAM bounded
+/// to at most `LARGE_POOL_MAX_BYTES` (64 MiB).
+static LARGE_READ_POOL: Mutex<(Vec<Vec<u8>>, usize)> = Mutex::new((Vec::new(), 0));
+const LARGE_POOL_MAX_BUFS: usize = 8;
+const LARGE_POOL_MAX_BYTES: usize = 64 << 20;
+
+fn trim_large_read_pool() {
+    let mut pool = LARGE_READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.0.clear();
+    pool.1 = 0;
+}
+
+/// Calls `f` with `size` bytes of a reusable read buffer (their contents are
+/// whatever the last texture left). Small buffers (`<= 2 MiB`) stay thread-local
+/// in L3; large buffers (`> 2 MiB`) are borrowed from `LARGE_READ_POOL` so
+/// streaming never calls `VirtualAlloc`/`VirtualFree` per texture.
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
+    const TLS_LIMIT: usize = 2 << 20;
+    if size <= TLS_LIMIT {
+        return READ.with(|read| {
+            let mut read = read.borrow_mut();
+            if read.len() < size {
+                read.resize(size, 0);
+            }
+            f(&mut read[..size])
+        });
+    }
+    let mut buf = {
+        let mut pool = LARGE_READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        // Pick the smallest pooled buffer that already fits `size` (or the largest
+        // available buffer to grow once rather than committing a fresh region).
+        let pick = pool
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= size)
+            .min_by_key(|(_, b)| b.capacity())
+            .or_else(|| pool.0.iter().enumerate().max_by_key(|(_, b)| b.capacity()))
+            .map(|(i, _)| i);
+        if let Some(i) = pick {
+            let b = pool.0.swap_remove(i);
+            pool.1 = pool.1.saturating_sub(b.capacity());
+            b
+        } else {
+            Vec::new()
         }
-        let out = f(&mut read[..size]);
-        // Reclaim large one-off detiling buffers so worker TLS never pins
-        // hundreds of MiB of permanent MEM_PRIVATE across 12-20 threads.
-        if read.capacity() > (2 << 20) {
-            read.clear();
-            read.shrink_to_fit();
+    };
+    if buf.len() < size {
+        buf.resize(size, 0);
+    }
+    let out = f(&mut buf[..size]);
+    let cap = buf.capacity();
+    if cap <= (32 << 20) && !crate::residency::critical_commit() {
+        let mut pool = LARGE_READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.0.len() < LARGE_POOL_MAX_BUFS && pool.1 + cap <= LARGE_POOL_MAX_BYTES {
+            pool.1 += cap;
+            pool.0.push(buf);
+            return out;
         }
-        out
-    })
+    }
+    drop(buf);
+    out
 }
 
 /// Whether a texture all of whose memory is mapped is read through the
@@ -541,6 +589,9 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
+    if crate::residency::pressured() || crate::residency::critical_commit() {
+        trim_large_read_pool();
+    }
     const IDLE_FRAMES: u64 = 4;
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let (went, bytes, evicted) = {
@@ -1516,6 +1567,13 @@ impl Staging {
         read
     }
 
+    /// Title virtual address span `[start, end)` read by this staging buffer.
+    #[inline]
+    pub(crate) fn title_span(&self) -> (usize, usize) {
+        let start = self.memory as usize;
+        (start, start.saturating_add(self.read))
+    }
+
     fn mark_partial(&self, partial: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         if partial {
@@ -1580,10 +1638,12 @@ impl Staging {
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(HASH_EVERY);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
+            // Short initial probe (4 frames) catches dynamic first-frame updates
+            // without forcing 64 frames of blind full-texture hashing across
+            // hundreds of newly streamed street textures; full `HOT_FRAMES` (64)
+            // activates only if `found_blind` observes an actual unguarded write.
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+                last.hot_until = frame + 4;
             }
             let hot = hot_textures() && frame < last.hot_until;
             if unwritten && !turn && !hot {
@@ -1744,10 +1804,10 @@ impl Staging {
         let mut there = 0;
         let got = with_read(size, |read| {
             let mut got = 0;
-            for _ in 0..4 {
+            for attempt in 0..2 {
                 got = crate::host::read_there(self.memory, read) as u64;
                 there = mapped_bytes(self.memory, size);
-                if got >= there.max(self.expected.load(Relaxed)) {
+                if got >= there.max(self.expected.load(Relaxed)) || attempt == 1 {
                     break;
                 }
                 crate::watch::change_over();

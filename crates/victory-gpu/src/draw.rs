@@ -707,7 +707,7 @@ pub(crate) struct State {
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
-    host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    host_targets: Option<(TargetKeyList, Option<TargetKey>)>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -1633,9 +1633,14 @@ impl State {
             return;
         };
         self.targets.clear();
-        let mut views = Vec::with_capacity(self.target_records.len());
-        let mut keys = Vec::with_capacity(self.target_records.len());
+        let mut views: [(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>); 8] =
+            Default::default();
+        let mut view_count = 0usize;
+        let mut keys = TargetKeyList::default();
         for record in &self.target_records {
+            if view_count >= 8 {
+                break;
+            }
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
@@ -1647,7 +1652,8 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
-                    views.push((None, Some(desc)));
+                    views[view_count] = (None, Some(desc));
+                    view_count += 1;
                     keys.push((0, record.key()));
                 }
                 continue;
@@ -1655,7 +1661,8 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            views.push((Some(texture), record.desc()));
+            views[view_count] = (Some(texture), record.desc());
+            view_count += 1;
             keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
@@ -1680,7 +1687,7 @@ impl State {
         }
         self.host_targets = Some(now);
         let mut rtvs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
-        let rtv_count = views.len().min(8);
+        let rtv_count = view_count;
         for (dst, (texture, desc)) in rtvs[..rtv_count].iter_mut().zip(&views[..rtv_count]) {
             *dst = host.rtv(*texture, desc.as_ref());
         }
@@ -3767,6 +3774,7 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         if p.stages.iter().any(|stage| stage.translated().stores) {
+            list.note_buf_gpu_write();
             self.buffers_written();
         } else {
             self.uav_clean = false;
@@ -4616,9 +4624,9 @@ impl State {
                 let once = ready_once() && selected.is_empty() && !group.has_written_uav;
                 if once
                     && known.epoch == list.epoch()
-                    && let Some((_, depth)) = known.ready.iter().rev().find(|(r, _)| *r == reader)
+                    && let Some(depth) = known.ready.find_rev(reader)
                 {
-                    if *depth {
+                    if depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     made.push((slot, first * 32));
@@ -4907,9 +4915,9 @@ impl State {
             TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
             let once = ready_once() && selected.is_empty() && !group.has_written_uav;
             let (epoch, ready) = if once {
-                (list.epoch(), vec![(reader, depth)])
+                (list.epoch(), FreshReady::one((reader, depth)))
             } else {
-                (0, Vec::new())
+                (0, FreshReady::default())
             };
             self.fresh_tables.insert(
                 key,
@@ -5163,6 +5171,7 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+            list.note_buf_gpu_write();
             self.vb_bound = false;
             self.ib_bound = false;
             self.uav_clean = false;
@@ -5736,6 +5745,93 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+/// Fixed-capacity stack list of up to 8 bound render-target keys (zero heap
+/// allocation on `OMSetRenderTargets`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct TargetKeyList {
+    len: u8,
+    items: [TargetKey; 8],
+}
+
+impl TargetKeyList {
+    #[inline]
+    fn push(&mut self, key: TargetKey) {
+        let i = self.len as usize;
+        if i < 8 {
+            self.items[i] = key;
+            self.len += 1;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+}
+
+type ReaderKey = (usize, usize, bool, usize);
+
+/// Inline-2 reader cache for [`FreshTable`]: 99.9% of fresh tables have 1–2
+/// readers per epoch, eliminating ~29k heap `Vec` allocations per frame.
+#[derive(Default)]
+struct FreshReady {
+    inline: [(ReaderKey, bool); 2],
+    len: u8,
+    extra: Option<Box<Vec<(ReaderKey, bool)>>>,
+}
+
+impl FreshReady {
+    #[inline]
+    fn one(entry: (ReaderKey, bool)) -> Self {
+        Self {
+            inline: [entry, ((0, 0, false, 0), false)],
+            len: 1,
+            extra: None,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len as usize + self.extra.as_ref().map_or(0, |v| v.len())
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        if let Some(extra) = self.extra.as_mut() {
+            extra.clear();
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, entry: (ReaderKey, bool)) {
+        let n = self.len as usize;
+        if n < 2 {
+            self.inline[n] = entry;
+            self.len += 1;
+        } else {
+            self.extra.get_or_insert_with(|| Box::new(Vec::with_capacity(4))).push(entry);
+        }
+    }
+
+    #[inline]
+    fn find_rev(&self, reader: ReaderKey) -> Option<bool> {
+        if let Some(extra) = self.extra.as_ref()
+            && let Some(&(_, d)) = extra.iter().rev().find(|&&(r, _)| r == reader)
+        {
+            return Some(d);
+        }
+        let n = self.len as usize;
+        for i in (0..n).rev() {
+            if self.inline[i].0 == reader {
+                return Some(self.inline[i].1);
+            }
+        }
+        None
+    }
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -5744,7 +5840,7 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready: FreshReady,
 }
 
 /// Whether a table a list reads again, with nothing changed in the list

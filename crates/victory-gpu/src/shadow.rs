@@ -443,11 +443,12 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out
 }
 
-/// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
-/// for each 64 KiB piece (a copy that does not start on a piece boundary
-/// has one piece more).
+/// The bytes of the hashes kept on the card for a copy of `size` bytes:
+/// 144 bytes for each 64 KiB piece (16B full-piece `uint4` hash + 16 x 8B
+/// per-4 KiB sub-page `uint2` hashes for sub-page readback & merge; a copy
+/// that does not start on a piece boundary has one piece more).
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
-    (size / PIECE as u64 + 2) * 16
+    (size / PIECE as u64 + 2) * 144
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -4179,11 +4180,15 @@ impl Shadow {
             // such a merge and compared after it would take the card's
             // bytes for the title's.
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
-            let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            let mut before = if self.card.is_none() {
+                Some(self.before.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
             let held = if self.card.is_some() {
                 self.data as usize
             } else {
-                before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
+                before.as_mut().and_then(|g| g.as_mut()).map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
             };
             if held == 0 {
                 note_stale(3);
@@ -4448,6 +4453,18 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        let j = crate::watch::journal_read();
+        self.nothing_new_with(&j, address, len)
+    }
+
+    /// [`Shadow::nothing_new`] reusing a caller-held [`crate::watch::JournalRead`]
+    /// so batch refresh workers acquire the shared journal lock once per 64 spans.
+    pub(crate) fn nothing_new_with(
+        &self,
+        j: &crate::watch::JournalRead,
+        address: usize,
+        len: usize,
+    ) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -4466,7 +4483,7 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged_for(from, to));
+        let same = crate::watch::nothing_new_with(j, from, to, start / PAGE, &copied.pages, copied.ranged_for(from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4676,19 +4693,32 @@ impl Shadow {
         bytes
     }
 
-    /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
-    fn note_landing(&self, from: usize, to: usize) {
+    /// Batched version of [`note_landing`]: marks all landed ranges under a
+    /// single `self.landings` lock acquisition per shadow per worker job.
+    fn note_landings_batch(&self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() {
+            return;
+        }
         let first = self.start as usize / KERNEL_PAGE;
-        let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
         let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
         if bits.is_empty() {
             let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
             bits.resize(all.div_ceil(64), 0);
         }
-        for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
+        for &(from, to) in ranges {
+            let pages = (self.start as usize + from) / KERNEL_PAGE - first
+                ..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
+            for page in pages {
+                bits[page / 64] |= 1 << (page % 64);
+            }
         }
         self.landing.store(true, Ordering::Release);
+    }
+
+    /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
+    #[cfg(test)]
+    fn note_landing(&self, from: usize, to: usize) {
+        self.note_landings_batch(&[(from, to)]);
     }
 
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
@@ -4853,6 +4883,8 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if self.mapped && to - from >= 256 {
+            crate::host::copy_mapped_stream(at, from as *const u8, to - from);
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
@@ -5244,6 +5276,17 @@ impl Shadow {
             joined(skip)
         };
         let mut put = 0;
+        // Mark landing pages BEFORE `land::piece` writes title memory so a
+        // concurrent `Shadow::update()` can never mistake a landing write for a
+        // title write and add the block to `card.dirty` (which would skip
+        // sibling pieces in the same flight!). Single lock per shadow per job.
+        let pre_ranges: Vec<(usize, usize)> = pieces
+            .iter()
+            .filter_map(|&(lo, hi, _)| (lo < hi && hi <= self.len as usize).then_some((lo, hi)))
+            .collect();
+        if !pre_ranges.is_empty() {
+            self.note_landings_batch(&pre_ranges);
+        }
         let single_part = [(0usize, 0usize)];
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
@@ -5275,9 +5318,6 @@ impl Shadow {
                 }
             };
             self.walls_merged(hi - lo, merged as usize);
-            if merged > 0 {
-                self.note_landing(lo, hi);
-            }
             put += merged;
         }
         put

@@ -421,8 +421,8 @@ pub(crate) fn bound_ordered(
     needs_uav_barrier: bool,
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, (dst, before, slot)) = (clamp()?, list.budget()?, list.indirect_scratch_slot(bytes)?);
-    clamp_into(list, c, (&dst, before, slot), budget, src, count, spec, false, needs_uav_barrier).then_some(dst)
+    let (c, budget, (dst, dst_gpu, before, slot)) = (clamp()?, list.budget()?, list.indirect_scratch_slot(bytes)?);
+    clamp_into(list, c, (&dst, dst_gpu, before, slot), budget, src, count, spec, false, needs_uav_barrier).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -441,8 +441,8 @@ pub(crate) fn bound_ahead(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, (dst, before, slot)) = (clamp()?, list.budget()?, list.indirect_scratch_slot(bytes)?);
-    clamp_into(list, c, (&dst, before, slot), budget, src, None, spec, true, true).then_some(dst)
+    let (c, budget, (dst, dst_gpu, before, slot)) = (clamp()?, list.budget()?, list.indirect_scratch_slot(bytes)?);
+    clamp_into(list, c, (&dst, dst_gpu, before, slot), budget, src, None, spec, true, true).then_some(dst)
 }
 
 /// [`record_clamp_as`] into `list`'s scratch ring slot `dst`, from `before`;
@@ -451,7 +451,7 @@ pub(crate) fn bound_ahead(
 fn clamp_into(
     list: &HostList,
     c: &Clamp,
-    (dst, before, slot): (&ID3D12Resource, D3D12_RESOURCE_STATES, usize),
+    (dst, dst_gpu, before, slot): (&ID3D12Resource, u64, D3D12_RESOURCE_STATES, usize),
     budget: u64,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
@@ -459,7 +459,7 @@ fn clamp_into(
     ahead: bool,
     needs_uav_barrier: bool,
 ) -> bool {
-    let recorded = record_clamp_as_ordered(c, &list.list, (dst, before), budget, src, count, spec, ahead, needs_uav_barrier);
+    let recorded = record_clamp_as_ordered(c, &list.list, (dst, dst_gpu, before), budget, src, count, spec, ahead, needs_uav_barrier);
     if recorded {
         list.indirect_slot_readable(slot);
     }
@@ -483,14 +483,16 @@ fn record_clamp_as(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
-    record_clamp_as_ordered(c, l, dst, budget, src, count, spec, ahead, true)
+    // SAFETY: live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.0.GetGPUVirtualAddress() };
+    record_clamp_as_ordered(c, l, (dst.0, dst_gpu, dst.1), budget, src, count, spec, ahead, true)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as_ordered(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
-    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    (dst, dst_gpu, before): (&ID3D12Resource, u64, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
@@ -505,8 +507,8 @@ fn record_clamp_as_ordered(
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
+    // SAFETY: live D3D12 buffer resource (`dst_gpu` cached in the list's ring).
+    let src_base = unsafe { src.GetGPUVirtualAddress() };
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
@@ -981,7 +983,7 @@ void main() {
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
         let (_now, now_ptr, _now_gpu) = warp.shared_buffer(size as u64);
-        let (_hashes, _, _hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_hashes, _, _hashes_gpu) = warp.shared_buffer(144 * u64::from(PIECES));
         let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(1 << 20);
         let (_snap, snap_ptr, snap_gpu) = warp.shared_buffer(65_792 * 4);
         let (_jobs, jobs_ptr, jobs_gpu) = warp.shared_buffer(256);
@@ -1020,7 +1022,7 @@ void main() {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: 4 * PIECES,
+                        NumElements: 36 * PIECES,
                         StructureByteStride: 0,
                         CounterOffsetInBytes: 0,
                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
@@ -1117,9 +1119,40 @@ void main() {
         assert_eq!(d1, 3, "piece 1 changed and allocated snapshot slot 0");
         assert_eq!(unsafe { differs_ptr.cast::<u32>().add(0).read_volatile() }, 0);
         assert_eq!(unsafe { differs_ptr.cast::<u32>().add(2).read_volatile() }, 0);
+        // Verify exact 4 KiB sub-page dirty mask (`at = PIECE + 1234` -> sub-page 0 only!)
+        // AND snapshot slot 0 bit-for-bit equality before mutating `now_ptr`.
+        let m1 = unsafe { differs_ptr.cast::<u32>().add(131_072 + 1).read_volatile() };
+        assert_eq!(m1, 1u32 << 0, "only 4 KiB sub-page 0 changed");
         let snapped = unsafe { std::slice::from_raw_parts(snap_ptr, PIECE) };
         let expected = unsafe { std::slice::from_raw_parts(now_ptr.add(PIECE), PIECE) };
         assert_eq!(snapped, expected, "snapshot slot 0 must match piece 1 bit-for-bit");
+        // Now flip bytes in sub-pages 3 and 15 of piece 1 -> mask must be `(1<<3) | (1<<15)`
+        // and slot 1 must match the updated piece 1 bit-for-bit!
+        unsafe {
+            now_ptr.add(PIECE + 3 * 4096 + 77).write_volatile(content[PIECE + 3 * 4096 + 77] ^ 0xA5);
+            now_ptr.add(PIECE + 15 * 4096 + 4095).write_volatile(content[PIECE + 15 * 4096 + 4095] ^ 0x3C);
+            let job: [u32; 8] = [0, PIECES, 0, 0, 0, size as u32, 0, 3];
+            std::ptr::copy_nonoverlapping(job.as_ptr(), jobs_ptr.cast::<u32>(), 8);
+            warp.list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+            warp.list.SetComputeRootSignature(&compare.root);
+            warp.list.SetPipelineState(&compare.pso);
+            let constants = [1u32, 0u32];
+            warp.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+            warp.list.SetComputeRootShaderResourceView(1, jobs_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(2, differs_gpu);
+            warp.list.SetComputeRootDescriptorTable(3, desc_gpu);
+            warp.list.SetComputeRootDescriptorTable(4, uav_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(5, snap_gpu);
+            warp.list.Dispatch(PIECES, 1, 1);
+        }
+        warp.submit_and_wait();
+        let d2 = unsafe { differs_ptr.cast::<u32>().add(1).read_volatile() };
+        assert_eq!(d2, (1 << 2) | 3, "piece 1 allocated snapshot slot 1");
+        let m2 = unsafe { differs_ptr.cast::<u32>().add(131_072 + 1).read_volatile() };
+        assert_eq!(m2, (1u32 << 3) | (1u32 << 15), "sub-pages 3 and 15 changed");
+        let snapped1 = unsafe { std::slice::from_raw_parts(snap_ptr.add(65_792), PIECE) };
+        let expected1 = unsafe { std::slice::from_raw_parts(now_ptr.add(PIECE), PIECE) };
+        assert_eq!(snapped1, expected1, "snapshot slot 1 must match updated piece 1 bit-for-bit");
     }
 
     /// What the passes over copies in the card's memory cost on the card

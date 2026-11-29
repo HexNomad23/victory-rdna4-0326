@@ -39,6 +39,108 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    ".globl victory_safe_copy_partial",
+    ".globl victory_safe_copy_partial_at",
+    ".globl victory_safe_copy_partial_after",
+    ".globl victory_safe_copy_partial_failed",
+    // rcx destination, rdx source, r8 bytes; rax: exact bytes copied before
+    // faulting (r8 if all succeeded). Eliminates re-copying megabytes before
+    // an uncommitted sparse-buffer hole.
+    "victory_safe_copy_partial:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "victory_safe_copy_partial_at:",
+    "rep movsb",
+    "victory_safe_copy_partial_after:",
+    "mov rax, r8",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_copy_partial_failed:",
+    "mov rax, r8",
+    "sub rax, rcx",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    ".globl victory_safe_stream_copy_avx512",
+    ".globl victory_safe_stream_copy_avx512_at",
+    ".globl victory_safe_stream_copy_avx512_after",
+    ".globl victory_safe_stream_copy_avx512_failed",
+    // Zen 5 AVX-512F non-temporal WC streaming copy (rcx dst, rdx src, r8 len).
+    // Uses only volatile registers (rax,rcx,rdx,r8,r9,zmm0-zmm3) -> pure leaf.
+    // Returns rax = bytes copied before any fault (r8 if all succeeded).
+    "victory_safe_stream_copy_avx512:",
+    "mov r9, r8",
+    "test r8, r8",
+    "jz 9f",
+    "victory_safe_stream_copy_avx512_at:",
+    "cmp r8, 64",
+    "jb 7f",
+    "1:",
+    "test cl, 63",
+    "jz 2f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "cmp r8, 64",
+    "jb 7f",
+    "jmp 1b",
+    "2:",
+    "cmp r8, 256",
+    "jb 4f",
+    "3:",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "vmovntdq zmmword ptr [rcx + 64], zmm1",
+    "vmovntdq zmmword ptr [rcx + 128], zmm2",
+    "vmovntdq zmmword ptr [rcx + 192], zmm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "cmp r8, 256",
+    "jae 3b",
+    "4:",
+    "cmp r8, 64",
+    "jb 6f",
+    "5:",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovntdq zmmword ptr [rcx], zmm0",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 5b",
+    "6:",
+    "sfence",
+    "vzeroupper",
+    "7:",
+    "test r8, r8",
+    "jz 9f",
+    "8:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 8b",
+    "victory_safe_stream_copy_avx512_after:",
+    "9:",
+    "mov rax, r9",
+    "ret",
+    "victory_safe_stream_copy_avx512_failed:",
+    "sfence",
+    "vzeroupper",
+    "mov rax, r9",
+    "sub rax, r8",
+    "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
     ".globl victory_safe_put_after",
@@ -285,6 +387,14 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_copy_partial(dst: *mut u8, src: *const u8, len: usize) -> usize;
+    fn victory_safe_copy_partial_at();
+    fn victory_safe_copy_partial_after();
+    fn victory_safe_copy_partial_failed();
+    fn victory_safe_stream_copy_avx512(dst: *mut u8, src: *const u8, len: usize) -> usize;
+    fn victory_safe_stream_copy_avx512_at();
+    fn victory_safe_stream_copy_avx512_after();
+    fn victory_safe_stream_copy_avx512_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -552,12 +662,58 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy(dst, src, len) != 0 }
 }
 
+/// Copies up to `len` bytes, returning the exact byte count copied before any
+/// faulting page (`len` if every byte succeeded).
+///
+/// # Safety
+/// Same as [`copy`].
+pub(crate) unsafe fn copy_partial(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    // SAFETY: a fault on either side leaves through `victory_safe_copy_partial_failed`.
+    unsafe { victory_safe_copy_partial(dst, src, len) }
+}
+
+#[inline(always)]
+fn has_avx512f() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f"))
+}
+
+/// Non-temporal AVX-512 WC streaming copy for ReBAR `GPU_UPLOAD` destinations,
+/// returning the exact byte count copied before any faulting page (`len` if all
+/// bytes succeeded). Falls back to [`copy_partial`] without AVX-512F or for tiny copies.
+///
+/// # Safety
+/// Same as [`copy`].
+pub(crate) unsafe fn stream_copy_partial(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    if len >= 256 && has_avx512f() {
+        // SAFETY: AVX-512F detected; faults leave through `victory_safe_stream_copy_avx512_failed`.
+        unsafe { victory_safe_stream_copy_avx512(dst, src, len) }
+    } else {
+        // SAFETY: as above.
+        unsafe { victory_safe_copy_partial(dst, src, len) }
+    }
+}
+
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
+    }
+    let (from, to) = (
+        victory_safe_copy_partial_at as *const () as usize,
+        victory_safe_copy_partial_after as *const () as usize,
+    );
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_partial_failed as *const () as usize);
+    }
+    let (from, to) = (
+        victory_safe_stream_copy_avx512_at as *const () as usize,
+        victory_safe_stream_copy_avx512_after as *const () as usize,
+    );
+    if (from..to).contains(&at) {
+        return Some(victory_safe_stream_copy_avx512_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
@@ -1073,5 +1229,52 @@ mod tests {
         let merged = unsafe { merge(at as *mut u8, now.as_ptr(), held.as_mut_ptr(), 4096, false) };
         assert!(!merged.there);
         assert!(guarded(at), "the merge's fault cleared the guard flag");
+    }
+
+    /// `copy_partial` and `stream_copy_partial` (AVX-512F NT on Zen 5) copy
+    /// every length and alignment accurately, and on an uncommitted hole
+    /// report exact bytes copied so sparse fallback never re-copies prefix MBs.
+    #[test]
+    fn partial_and_stream_copies_handle_alignment_and_sparse_holes() {
+        assert!(on());
+        let (src, dst) = (Pages::new(1 << 16), Pages::new(1 << 16));
+        src.fill();
+        for len in [0usize, 1, 7, 63, 64, 127, 255, 256, 257, 319, 320, 4095, 4096, 4097, 32_768, 60_000] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (17, 5), (63, 1), (64, 64)] {
+                // SAFETY: inside the two allocations.
+                unsafe {
+                    std::ptr::write_bytes(dst.0, 0xCC, dst.1);
+                    assert_eq!(copy_partial(dst.0.add(da), src.0.add(sa), len), len);
+                    let (to, from) = (std::slice::from_raw_parts(dst.0, dst.1), std::slice::from_raw_parts(src.0, src.1));
+                    assert_eq!(to[da..da + len], from[sa..sa + len]);
+                    assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xCC));
+
+                    std::ptr::write_bytes(dst.0, 0xDD, dst.1);
+                    assert_eq!(stream_copy_partial(dst.0.add(da), src.0.add(sa), len), len);
+                    let (to, from) = (std::slice::from_raw_parts(dst.0, dst.1), std::slice::from_raw_parts(src.0, src.1));
+                    assert_eq!(to[da..da + len], from[sa..sa + len]);
+                    assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xDD));
+                }
+            }
+        }
+        // Decommit the third 4 KiB page of `src`: both `copy_partial` and
+        // `stream_copy_partial` must copy at least 8192 bytes (first two pages)
+        // and stop cleanly at the faulting page boundary.
+        // SAFETY: page 2 of our allocation.
+        assert_ne!(unsafe { VirtualFree(src.0.add(8192).cast(), 4096, MEM_DECOMMIT) }, 0);
+        // SAFETY: inside the two allocations; VEH catches the fault at +8192.
+        unsafe {
+            std::ptr::write_bytes(dst.0, 0xAA, dst.1);
+            let done = copy_partial(dst.0, src.0, 16_384);
+            assert_eq!(done, 8192);
+            let (to, from) = (std::slice::from_raw_parts(dst.0, 8192), std::slice::from_raw_parts(src.0, 8192));
+            assert_eq!(to, from);
+
+            std::ptr::write_bytes(dst.0, 0xBB, dst.1);
+            let done = stream_copy_partial(dst.0, src.0, 16_384);
+            assert!(done <= 8192 && done >= 8192 - 64, "unexpected stream_copy_partial progress {done}");
+            let (to, from) = (std::slice::from_raw_parts(dst.0, done), std::slice::from_raw_parts(src.0, done));
+            assert_eq!(to, from);
+        }
     }
 }

@@ -362,15 +362,22 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
+        let mut check = |k: usize| {
             let (j, at): (usize, u32) = out[k];
             let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
+                return;
             };
             if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
                 level = at + 1;
+            }
+        };
+        if writes {
+            for k in 0..out.len() {
+                check(k);
+            }
+        } else {
+            for &k in &copies {
+                check(k);
             }
         }
         if writes {
@@ -414,13 +421,14 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// its index in `runs`, and its place in the list). `written`: what flights may write.
+fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize, usize)>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
-    for list in runs {
+    for (run_idx, list) in runs.iter().enumerate() {
+        let list_ptr = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
@@ -453,7 +461,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            steps.push((list_ptr, run_idx, i));
         }
     }
     (does, steps)
@@ -505,11 +513,10 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
+/// Where the bytes of the fill that is `step` (index in `runs`, place in it) go.
+fn fill_to(runs: &[&HostList], run_idx: usize, step_idx: usize) -> Option<FillTo> {
+    let list = runs.get(run_idx)?;
+    match list.deferred().copies.get(step_idx)? {
         Step::Fill(_, _, _, to) => to.clone(),
         _ => None,
     }
@@ -704,9 +711,23 @@ mod late {
     }
 
     /// Whether the title was found writing a page of `[from, to)` late.
+    #[cfg(test)]
     pub(super) fn written(from: usize, to: usize) -> bool {
         let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
+    }
+
+    /// Whether the title was found writing a page of any range in `ranges` late,
+    /// taking the lock at most once for the whole submission.
+    pub(super) fn any_written(mut ranges: impl Iterator<Item = (usize, usize)>) -> bool {
+        let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = pages.as_ref() else {
+            return false;
+        };
+        if p.is_empty() {
+            return false;
+        }
+        ranges.any(|(from, to)| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
     }
 
     /// The submission has landed: what the fills of `sent` (place, length,
@@ -888,7 +909,10 @@ impl Host {
         // Every fill of the submission, taken or not: one done on the CPU is
         // done now too, not after the wait ([`late`]).
         if late::on()
-            && does.iter().any(|d| matches!(*d, Does::Fill { src, len, .. } if late::written(src, src + len)))
+            && late::any_written(does.iter().filter_map(|d| match *d {
+                Does::Fill { src, len, .. } => Some((src, src + len)),
+                _ => None,
+            }))
         {
             late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
             return Err(WRITTEN_LATE);
@@ -969,7 +993,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match fill_to(runs, steps[i].1, steps[i].2) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -1082,7 +1106,7 @@ impl Host {
         noted(&ops);
         spent.end();
         let steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
-            chosen.iter().map(|&(i, _)| steps[i]).collect();
+            chosen.iter().map(|&(i, _)| (steps[i].0, steps[i].2)).collect();
         // The fills left to the CPU: done when the submission is prepared,
         // now, into upload memory that holds them until its lists are reset.
         let mut cpu = Vec::new();

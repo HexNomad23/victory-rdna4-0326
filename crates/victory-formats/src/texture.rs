@@ -864,48 +864,101 @@ unsafe fn detile_runs_avx512<const N: usize>(
     runs: &[(usize, usize, usize)],
 ) {
     use std::arch::x86_64::*;
+    // Use non-temporal 64-byte streaming stores when writing aligned D3D12
+    // UPLOAD WC staging rows so bulk texture detiling never pollutes Zen 5
+    // L1/L2/96 MB 3D V-Cache.
+    let nt = (dst as usize).is_multiple_of(64);
     unsafe {
         match N {
             64 => {
-                for &(off, ..) in runs {
-                    let v = _mm512_loadu_si512(src.add(off).cast());
-                    _mm512_storeu_si512(dst.cast(), v);
-                    dst = dst.add(64);
+                if nt {
+                    for &(off, ..) in runs {
+                        let v = _mm512_loadu_si512(src.add(off).cast());
+                        _mm512_stream_si512(dst.cast(), v);
+                        dst = dst.add(64);
+                    }
+                    _mm_sfence();
+                } else {
+                    for &(off, ..) in runs {
+                        let v = _mm512_loadu_si512(src.add(off).cast());
+                        _mm512_storeu_si512(dst.cast(), v);
+                        dst = dst.add(64);
+                    }
                 }
             }
             128 => {
-                for &(off, ..) in runs {
-                    let p = src.add(off);
-                    let v0 = _mm512_loadu_si512(p.cast());
-                    let v1 = _mm512_loadu_si512(p.add(64).cast());
-                    _mm512_storeu_si512(dst.cast(), v0);
-                    _mm512_storeu_si512(dst.add(64).cast(), v1);
-                    dst = dst.add(128);
+                if nt {
+                    for &(off, ..) in runs {
+                        let p = src.add(off);
+                        let v0 = _mm512_loadu_si512(p.cast());
+                        let v1 = _mm512_loadu_si512(p.add(64).cast());
+                        _mm512_stream_si512(dst.cast(), v0);
+                        _mm512_stream_si512(dst.add(64).cast(), v1);
+                        dst = dst.add(128);
+                    }
+                    _mm_sfence();
+                } else {
+                    for &(off, ..) in runs {
+                        let p = src.add(off);
+                        let v0 = _mm512_loadu_si512(p.cast());
+                        let v1 = _mm512_loadu_si512(p.add(64).cast());
+                        _mm512_storeu_si512(dst.cast(), v0);
+                        _mm512_storeu_si512(dst.add(64).cast(), v1);
+                        dst = dst.add(128);
+                    }
                 }
             }
             256 => {
-                for &(off, ..) in runs {
-                    let p = src.add(off);
-                    let v0 = _mm512_loadu_si512(p.cast());
-                    let v1 = _mm512_loadu_si512(p.add(64).cast());
-                    let v2 = _mm512_loadu_si512(p.add(128).cast());
-                    let v3 = _mm512_loadu_si512(p.add(192).cast());
-                    _mm512_storeu_si512(dst.cast(), v0);
-                    _mm512_storeu_si512(dst.add(64).cast(), v1);
-                    _mm512_storeu_si512(dst.add(128).cast(), v2);
-                    _mm512_storeu_si512(dst.add(192).cast(), v3);
-                    dst = dst.add(256);
+                if nt {
+                    for &(off, ..) in runs {
+                        let p = src.add(off);
+                        let v0 = _mm512_loadu_si512(p.cast());
+                        let v1 = _mm512_loadu_si512(p.add(64).cast());
+                        let v2 = _mm512_loadu_si512(p.add(128).cast());
+                        let v3 = _mm512_loadu_si512(p.add(192).cast());
+                        _mm512_stream_si512(dst.cast(), v0);
+                        _mm512_stream_si512(dst.add(64).cast(), v1);
+                        _mm512_stream_si512(dst.add(128).cast(), v2);
+                        _mm512_stream_si512(dst.add(192).cast(), v3);
+                        dst = dst.add(256);
+                    }
+                    _mm_sfence();
+                } else {
+                    for &(off, ..) in runs {
+                        let p = src.add(off);
+                        let v0 = _mm512_loadu_si512(p.cast());
+                        let v1 = _mm512_loadu_si512(p.add(64).cast());
+                        let v2 = _mm512_loadu_si512(p.add(128).cast());
+                        let v3 = _mm512_loadu_si512(p.add(192).cast());
+                        _mm512_storeu_si512(dst.cast(), v0);
+                        _mm512_storeu_si512(dst.add(64).cast(), v1);
+                        _mm512_storeu_si512(dst.add(128).cast(), v2);
+                        _mm512_storeu_si512(dst.add(192).cast(), v3);
+                        dst = dst.add(256);
+                    }
                 }
             }
             32 => {
                 let mut i = 0;
-                while i + 2 <= runs.len() {
-                    let a = _mm256_loadu_si256(src.add(runs[i].0).cast());
-                    let b = _mm256_loadu_si256(src.add(runs[i + 1].0).cast());
-                    let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
-                    _mm512_storeu_si512(dst.cast(), z);
-                    dst = dst.add(64);
-                    i += 2;
+                if nt {
+                    while i + 2 <= runs.len() {
+                        let a = _mm256_loadu_si256(src.add(runs[i].0).cast());
+                        let b = _mm256_loadu_si256(src.add(runs[i + 1].0).cast());
+                        let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+                        _mm512_stream_si512(dst.cast(), z);
+                        dst = dst.add(64);
+                        i += 2;
+                    }
+                    _mm_sfence();
+                } else {
+                    while i + 2 <= runs.len() {
+                        let a = _mm256_loadu_si256(src.add(runs[i].0).cast());
+                        let b = _mm256_loadu_si256(src.add(runs[i + 1].0).cast());
+                        let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+                        _mm512_storeu_si512(dst.cast(), z);
+                        dst = dst.add(64);
+                        i += 2;
+                    }
                 }
                 if i < runs.len() {
                     let a = _mm256_loadu_si256(src.add(runs[i].0).cast());
@@ -914,17 +967,33 @@ unsafe fn detile_runs_avx512<const N: usize>(
             }
             16 => {
                 let mut i = 0;
-                while i + 4 <= runs.len() {
-                    let v0 = _mm_loadu_si128(src.add(runs[i].0).cast());
-                    let v1 = _mm_loadu_si128(src.add(runs[i + 1].0).cast());
-                    let v2 = _mm_loadu_si128(src.add(runs[i + 2].0).cast());
-                    let v3 = _mm_loadu_si128(src.add(runs[i + 3].0).cast());
-                    let lo = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v0), v1);
-                    let hi = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v2), v3);
-                    let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
-                    _mm512_storeu_si512(dst.cast(), z);
-                    dst = dst.add(64);
-                    i += 4;
+                if nt {
+                    while i + 4 <= runs.len() {
+                        let v0 = _mm_loadu_si128(src.add(runs[i].0).cast());
+                        let v1 = _mm_loadu_si128(src.add(runs[i + 1].0).cast());
+                        let v2 = _mm_loadu_si128(src.add(runs[i + 2].0).cast());
+                        let v3 = _mm_loadu_si128(src.add(runs[i + 3].0).cast());
+                        let lo = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v0), v1);
+                        let hi = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v2), v3);
+                        let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+                        _mm512_stream_si512(dst.cast(), z);
+                        dst = dst.add(64);
+                        i += 4;
+                    }
+                    _mm_sfence();
+                } else {
+                    while i + 4 <= runs.len() {
+                        let v0 = _mm_loadu_si128(src.add(runs[i].0).cast());
+                        let v1 = _mm_loadu_si128(src.add(runs[i + 1].0).cast());
+                        let v2 = _mm_loadu_si128(src.add(runs[i + 2].0).cast());
+                        let v3 = _mm_loadu_si128(src.add(runs[i + 3].0).cast());
+                        let lo = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v0), v1);
+                        let hi = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v2), v3);
+                        let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+                        _mm512_storeu_si512(dst.cast(), z);
+                        dst = dst.add(64);
+                        i += 4;
+                    }
                 }
                 while i < runs.len() {
                     let v = _mm_loadu_si128(src.add(runs[i].0).cast());
@@ -935,19 +1004,37 @@ unsafe fn detile_runs_avx512<const N: usize>(
             }
             8 => {
                 let mut i = 0;
-                while i + 8 <= runs.len() {
-                    let q0 = (src.add(runs[i].0) as *const i64).read_unaligned();
-                    let q1 = (src.add(runs[i + 1].0) as *const i64).read_unaligned();
-                    let q2 = (src.add(runs[i + 2].0) as *const i64).read_unaligned();
-                    let q3 = (src.add(runs[i + 3].0) as *const i64).read_unaligned();
-                    let q4 = (src.add(runs[i + 4].0) as *const i64).read_unaligned();
-                    let q5 = (src.add(runs[i + 5].0) as *const i64).read_unaligned();
-                    let q6 = (src.add(runs[i + 6].0) as *const i64).read_unaligned();
-                    let q7 = (src.add(runs[i + 7].0) as *const i64).read_unaligned();
-                    let z = _mm512_set_epi64(q7, q6, q5, q4, q3, q2, q1, q0);
-                    _mm512_storeu_si512(dst.cast(), z);
-                    dst = dst.add(64);
-                    i += 8;
+                if nt {
+                    while i + 8 <= runs.len() {
+                        let q0 = (src.add(runs[i].0) as *const i64).read_unaligned();
+                        let q1 = (src.add(runs[i + 1].0) as *const i64).read_unaligned();
+                        let q2 = (src.add(runs[i + 2].0) as *const i64).read_unaligned();
+                        let q3 = (src.add(runs[i + 3].0) as *const i64).read_unaligned();
+                        let q4 = (src.add(runs[i + 4].0) as *const i64).read_unaligned();
+                        let q5 = (src.add(runs[i + 5].0) as *const i64).read_unaligned();
+                        let q6 = (src.add(runs[i + 6].0) as *const i64).read_unaligned();
+                        let q7 = (src.add(runs[i + 7].0) as *const i64).read_unaligned();
+                        let z = _mm512_set_epi64(q7, q6, q5, q4, q3, q2, q1, q0);
+                        _mm512_stream_si512(dst.cast(), z);
+                        dst = dst.add(64);
+                        i += 8;
+                    }
+                    _mm_sfence();
+                } else {
+                    while i + 8 <= runs.len() {
+                        let q0 = (src.add(runs[i].0) as *const i64).read_unaligned();
+                        let q1 = (src.add(runs[i + 1].0) as *const i64).read_unaligned();
+                        let q2 = (src.add(runs[i + 2].0) as *const i64).read_unaligned();
+                        let q3 = (src.add(runs[i + 3].0) as *const i64).read_unaligned();
+                        let q4 = (src.add(runs[i + 4].0) as *const i64).read_unaligned();
+                        let q5 = (src.add(runs[i + 5].0) as *const i64).read_unaligned();
+                        let q6 = (src.add(runs[i + 6].0) as *const i64).read_unaligned();
+                        let q7 = (src.add(runs[i + 7].0) as *const i64).read_unaligned();
+                        let z = _mm512_set_epi64(q7, q6, q5, q4, q3, q2, q1, q0);
+                        _mm512_storeu_si512(dst.cast(), z);
+                        dst = dst.add(64);
+                        i += 8;
+                    }
                 }
                 while i < runs.len() {
                     let q = (src.add(runs[i].0) as *const u64).read_unaligned();
