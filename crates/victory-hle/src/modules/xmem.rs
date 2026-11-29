@@ -1700,6 +1700,11 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
+    let same_slice = |a: Option<&Slice>, b: Option<&Slice>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.section, &b.section) && a.index == b.index,
+        _ => false,
+    };
     let mut ok = true;
     let mut at = 0;
     while at < pages.len() {
@@ -1715,12 +1720,19 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             }
             let slice = from.map(|from| physical.slice_at(from));
             ok &= !matches!(slice, Some(None));
-            touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
+            let want = slice.flatten();
+            let cur = physical.slice_at(to);
             at += 1;
+            if same_slice(cur.as_ref(), want.as_ref()) {
+                continue;
+            }
+            touched.insert(to);
+            ops.push(Op::new(to, want));
         }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        if !ops.is_empty() {
+            let _changing = victory_gpu::title_memory_remapping();
+            ok &= change(&mut physical, ops);
+        }
     }
     ok
 }
@@ -1728,6 +1740,11 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
 fn scatter(wanted: &[(usize, usize)]) -> bool {
+    let same_slice = |a: Option<&Slice>, b: Option<&Slice>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.section, &b.section) && a.index == b.index,
+        _ => false,
+    };
     let mut ok = true;
     let mut at = 0;
     while at < wanted.len() {
@@ -1742,23 +1759,30 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
             let table = page_table();
             let mut touched = std::collections::HashSet::new();
             for &(to, page) in &wanted[at..] {
-                if ops.len() == GROUP || !touched.insert(to) {
+                if ops.len() == GROUP || touched.contains(&to) {
                     break;
                 }
-                let slice = table.pages.get(&page).cloned();
+                let slice = if page == 0 { None } else { table.pages.get(&page).cloned() };
                 if page != 0 && slice.is_none() {
                     tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
                     ok = false;
                 }
-                ops.push(Op::new(to, slice));
+                let cur = physical.slice_at(to);
                 at += 1;
+                if same_slice(cur.as_ref(), slice.as_ref()) {
+                    continue;
+                }
+                touched.insert(to);
+                ops.push(Op::new(to, slice));
             }
         }
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        if !ops.is_empty() {
+            let _changing = victory_gpu::title_memory_remapping();
+            ok &= change(&mut physical, ops);
+        }
     }
     ok
 }
@@ -1804,10 +1828,7 @@ fn asked_threads() -> Option<usize> {
     static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
         match std::env::var("VICTORY_MAP_THREADS") {
             Ok(v) if v.trim() == "auto" => None,
-            // Default to 1 so XMemMapPhysicalPagesScatter and map_aliases take
-            // their coalesced, unchanged-skipping fast paths instead of exploding
-            // 4 MiB streaming blocks into 64x individual 64 KiB VAD/GUARDS locks.
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 32)),
+            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
         }
     });
     *ASKED

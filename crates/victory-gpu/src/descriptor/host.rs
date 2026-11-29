@@ -5334,14 +5334,7 @@ impl HostHeap {
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
-                // Show opaque 1x1 mid-gray (`neutral_for`, alpha=1.0, safely
-                // guarded against integer/MSAA SRVs) instead of solid-black
-                // null views while a new-zone texture waits in the queue.
-                if !self.sampler && live_tex(&view) {
-                    neutral_for(&view, self.at(index)).map(Some)
-                } else {
-                    None
-                }
+                None
             } else {
                 let twin = self.twin(index);
                 let twin_private = twin.is_some_and(|t| t.ptr != self.cpu(self.raw + index).ptr);
@@ -6839,10 +6832,10 @@ fn kin(old: &View, new: &View) -> Kin {
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
-        return if on { 2 } else { 0 };
+        return if on { 1 } else { 0 };
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+    *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
 /// Slots that showed a texture and were written with a view of another,

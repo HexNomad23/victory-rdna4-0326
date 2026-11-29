@@ -1804,11 +1804,6 @@ pub(crate) struct HostList {
     /// allowing `draw::State` to detect list switches or resets without taking
     /// `self.deferred` Mutex on every indirect execution.
     reset_gen: std::sync::atomic::AtomicU64,
-    /// True once any GPU buffer write (UAV store, `CopyBufferRegion`, or
-    /// `Step::Placed`) has been recorded into this list since `reset()`.
-    /// Lets `COMMON -> READ-ONLY` buffer barriers skip redundant global drains
-    /// before any buffer has been written in this recording.
-    buf_gpu_written: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -3088,7 +3083,7 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
         uint sub  = thread >> 2u;
         uint lane = thread & 3u;
         uint sub_lo = lo + sub * 4096u;
-        uint sub_hi = min(sub_lo + 4096u, hi);
+        uint sub_hi = (sub == 15u) ? hi : min(sub_lo + 4096u, hi);
         uint4 sh = HASH_SEED + thread;
         uint src_at = sub_lo + lane * 16u;
         if (snap_slot != 0xFFFFFFFFu) {
@@ -5392,7 +5387,6 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 buf_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 reset_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
-                buf_gpu_written: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6243,7 +6237,7 @@ impl Host {
                                 let b1 = (b0 + run).min(16);
                                 m &= !(((1u32 << (b1 - b0)) - 1) << b0);
                                 let s_lo = (piece_lo + b0 * 4096).max(lo);
-                                let s_hi = (piece_lo + b1 * 4096).min(hi);
+                                let s_hi = if b1 == 16 { hi } else { (piece_lo + b1 * 4096).min(hi) };
                                 push_range(&r.shadow, copy, s_lo, s_hi);
                             }
                         } else {
@@ -8156,7 +8150,6 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.reset_gen.store(next_epoch(), Ordering::Relaxed);
         self.changed_buffer();
-        self.buf_gpu_written.store(false, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -8325,19 +8318,6 @@ impl HostList {
         let e = next_epoch();
         self.epoch.store(e, Ordering::Relaxed);
         self.buf_epoch.store(e, Ordering::Relaxed);
-        self.buf_gpu_written.store(true, Ordering::Relaxed);
-    }
-
-    /// Notes that a GPU shader store or buffer copy wrote to a buffer in this
-    /// recording (conservative guard for skipping `COMMON -> READ-ONLY` barriers).
-    #[inline]
-    pub(crate) fn note_buf_gpu_write(&self) {
-        self.buf_gpu_written.store(true, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn has_buf_gpu_written(&self) -> bool {
-        self.buf_gpu_written.load(Ordering::Relaxed)
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -9053,11 +9033,18 @@ impl HostList {
         self.keep(&shadow.buffer);
         // SAFETY: an open list; live buffers (`shadow.buffer` kept above and in
         // `COMMON`; `cbv_buf` owned by `self.cbv_gpu`, transitioned cleanly).
-        // Bracket the copy with `wait_for_all` so prior shader/copy writes to
-        // `shadow.buffer` are visible in L2 before the copy and `shadow.buffer`
-        // is flushed cleanly before later shader accesses in this list.
-        let all_gb = D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        // Bracket the copy with buffer-only Enhanced Global Barriers (via cached
+        // `list7`, zero `QueryInterface`) so prior shader/copy writes to
+        // `shadow.buffer` are visible in L2 before `CopyBufferRegion` and
+        // `cbv_buf` / `shadow.buffer` are coherent for all shader/IA/copy stages
+        // without stalling RDNA 4 Render Target / Depth-Stencil ROPs!
+        let before_gb = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(
+                D3D12_BARRIER_SYNC_ALL_SHADING.0
+                    | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                    | D3D12_BARRIER_SYNC_COPY.0
+                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+            ),
             SyncAfter: D3D12_BARRIER_SYNC_COPY,
             AccessBefore: D3D12_BARRIER_ACCESS(
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
@@ -9069,12 +9056,26 @@ impl HostList {
         };
         let after_gb = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COPY,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC(
+                D3D12_BARRIER_SYNC_ALL_SHADING.0
+                    | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                    | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                    | D3D12_BARRIER_SYNC_COPY.0,
+            ),
             AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-            AccessAfter: D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+            AccessAfter: D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+            ),
         };
         unsafe {
-            if !self.list.global_barrier(all_gb) {
+            if !self.list.global_barrier(before_gb) {
                 place::wait_for_all(host, &self.list);
             }
             if was_generic_read {
@@ -10605,7 +10606,9 @@ impl Batch {
             self.flush_one(&shadow);
         }
         self.ahead.retain(|_, &mut (from, to)| !overlaps(from, to));
-        self.textures.retain(|_, &mut (from, to)| !overlaps(from, to));
+        // Always clear `self.textures` on title writes so aliased physical-page
+        // texture writes are never skipped in this submission.
+        self.textures.clear();
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -13771,12 +13774,12 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(batch.texture_due_at(ka, (0x1000, 0x2000)));
         assert!(batch.texture_due_at(kb, (0x8000, 0x9000)));
         assert!(!batch.texture_due_at(ka, (0x1000, 0x2000)));
-        // A range-scoped title write only invalidates overlapping textures,
-        // preserving disjoint textures in the submission's cache.
+        // Any title write (including range-scoped) clears `self.textures` so
+        // aliased physical-page texture writes are never skipped.
         batch.title_written_range(0x1400, 0x200);
         assert!(batch.texture_due_at(ka, (0x1000, 0x2000)));
-        assert!(!batch.texture_due_at(kb, (0x8000, 0x9000)));
-        // An unknown-range title write invalidates all textures.
+        assert!(batch.texture_due_at(kb, (0x8000, 0x9000)));
+        // An unknown-range title write also invalidates all textures.
         batch.title_written();
         assert!(batch.texture_due_at(ka, (0x1000, 0x2000)));
         assert!(batch.texture_due_at(kb, (0x8000, 0x9000)));

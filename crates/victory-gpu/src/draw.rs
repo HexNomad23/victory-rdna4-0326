@@ -2640,7 +2640,7 @@ impl State {
         // in which case run a bounded 2 ms catch-up pass.
         let prev_budget = PASS_BUDGET.get();
         let host_ptr = std::ptr::from_ref(host) as u64;
-        let backlog = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed) >= 512;
+        let backlog = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed) >= 64;
         let early_ran = frame > 60
             && prev_budget.is_none()
             && (EARLY_TEXTURES_FRAME.load(Ordering::Acquire) == frame
@@ -2656,7 +2656,7 @@ impl State {
                     std::env::var("VICTORY_HEAP_TEXTURES_MS")
                         .ok()
                         .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(2)
+                        .unwrap_or(4)
                 });
                 PASS_BUDGET.set(Some((ms, 256 << 20, false)));
             }
@@ -3216,10 +3216,11 @@ impl State {
         }
         let mut served = true;
         let mut deferred_count = 0u32;
-        // Bound the ENTIRE pass (upkeep + due scan + uploads) against `pass_deadline`
-        // (with at least 1 ms guaranteed for the scan loop after upkeep) so
-        // `VICTORY_HEAP_TEXTURES_MS` genuinely prevents `heap buffers` spikes.
-        let loop_deadline = pass_deadline.max(std::time::Instant::now() + std::time::Duration::from_millis(1));
+        // Start the scan timer AFTER bounded upkeep (`<= 2 ms` flip_deadline) so
+        // every frame gets its full `VICTORY_EARLY_TEXTURES_MS` / `HEAP_TEXTURES_MS`
+        // scan window to enqueue streaming textures onto the async `ahead` copy-queue
+        // workers instead of losing most of the budget to `QueryVideoMemoryInfo` + flips.
+        let scan_began = std::time::Instant::now();
         for (n, (index, write)) in due.into_iter().enumerate() {
             // One of a bake draw's own: now, whatever the budget and the
             // card's room, up to bytes of its own.
@@ -3227,11 +3228,7 @@ impl State {
             if n < sourced && !source {
                 once!("a decoration bake draw samples more than VICTORY_BAKE_SOURCES_MB megabytes of textures not on the card yet: the rest take their turn");
             }
-            if !source
-                && (SPENT.load(Ordering::Relaxed) >= bytes_at_most
-                    || std::time::Instant::now() >= loop_deadline
-                    || began.elapsed() > span + std::time::Duration::from_millis(2))
-            {
+            if !source && (SPENT.load(Ordering::Relaxed) >= bytes_at_most || scan_began.elapsed() > span) {
                 served = false;
                 break;
             }
@@ -3774,7 +3771,6 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         if p.stages.iter().any(|stage| stage.translated().stores) {
-            list.note_buf_gpu_write();
             self.buffers_written();
         } else {
             self.uav_clean = false;
@@ -5171,7 +5167,6 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            list.note_buf_gpu_write();
             self.vb_bound = false;
             self.ib_bound = false;
             self.uav_clean = false;

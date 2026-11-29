@@ -1638,12 +1638,11 @@ impl Staging {
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(HASH_EVERY);
-            // Short initial probe (4 frames) catches dynamic first-frame updates
-            // without forcing 64 frames of blind full-texture hashing across
-            // hundreds of newly streamed street textures; full `HOT_FRAMES` (64)
-            // activates only if `found_blind` observes an actual unguarded write.
+            // A texture starts hot: one written that way from its first
+            // frames on changes before the hash has ever caught it, and
+            // newly streamed textures receive higher mips over ~1-2 seconds.
             if last.hot_until == 0 {
-                last.hot_until = frame + 4;
+                last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
             if unwritten && !turn && !hot {
@@ -1804,10 +1803,10 @@ impl Staging {
         let mut there = 0;
         let got = with_read(size, |read| {
             let mut got = 0;
-            for attempt in 0..2 {
+            for _ in 0..4 {
                 got = crate::host::read_there(self.memory, read) as u64;
                 there = mapped_bytes(self.memory, size);
-                if got >= there.max(self.expected.load(Relaxed)) || attempt == 1 {
+                if got >= there.max(self.expected.load(Relaxed)) {
                     break;
                 }
                 crate::watch::change_over();

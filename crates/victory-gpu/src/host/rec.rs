@@ -202,14 +202,15 @@ impl Rec {
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        // A resource whose state changes again (or has a UAV/aliasing barrier
-        // touching an already-held resource): what is held goes first, so that
-        // no single `ResourceBarrier` call merges dependent barriers on one resource.
-        if barriers
-            .iter()
-            .flat_map(named)
-            .flatten()
-            .any(|r| held.keys.contains(r))
+        // Preserve strict barrier order: if a pending Enhanced Global barrier
+        // was recorded earlier, flush it before queuing new legacy transitions
+        // (and likewise if any incoming resource conflicts with held keys).
+        if held.pending_global.is_some()
+            || barriers
+                .iter()
+                .flat_map(named)
+                .flatten()
+                .any(|r| held.keys.contains(r))
         {
             // SAFETY: as in `flush`.
             unsafe { self.emit_held(&mut held) };
@@ -385,7 +386,7 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let cases: [(&str, D3D12_GLOBAL_BARRIER); 9] = [
+        let cases: [(&str, D3D12_GLOBAL_BARRIER); 10] = [
             ("all_common", D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -471,6 +472,41 @@ mod tests {
                         | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
                         | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
                         | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+                ),
+            }),
+            ("buffer_all_write_to_all", D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(
+                    D3D12_BARRIER_SYNC_ALL_SHADING.0
+                        | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                        | D3D12_BARRIER_SYNC_COPY.0
+                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+                ),
+                SyncAfter: D3D12_BARRIER_SYNC(
+                    D3D12_BARRIER_SYNC_ALL_SHADING.0
+                        | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+                        | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+                        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                        | D3D12_BARRIER_SYNC_COPY.0
+                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+                ),
+                AccessBefore: D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+                ),
+                AccessAfter: D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                        | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+                        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+                        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
                 ),
             }),
         ];
