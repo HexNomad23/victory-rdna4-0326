@@ -562,7 +562,11 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_and_flags().0
+    }
+
+    pub(crate) fn finish_and_flags(mut self) -> (Vec<u8>, u64) {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -940,9 +944,6 @@ impl Shader {
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }
-        if self.flags & flags::EARLY_DEPTH_STENCIL != 0 {
-            features |= 0x2;
-        }
         if self.flags & flags::UAVS_EVERY_STAGE != 0 {
             features |= 0x4;
         }
@@ -1004,7 +1005,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), self.flags)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

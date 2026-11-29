@@ -1505,7 +1505,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
                         None => unreachable!(),
                     });
-                    if packed.capacity() > 2 << 20 {
+                    if packed.capacity() > 8 << 20 {
                         packed.clear();
                         packed.shrink_to_fit();
                     }
@@ -1642,7 +1642,7 @@ fn with_source<T>(
             Ok(()) => f(&buf[..size]),
             Err(hr) => Err(on_read_err(hr)),
         };
-        if buf.capacity() > 4 << 20 {
+        if buf.capacity() > 16 << 20 {
             buf.clear();
             buf.shrink_to_fit();
         }
@@ -1724,11 +1724,10 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         drop(writing);
-        // Again now that the bytes are there: a texture looked at in between
-        // was uploaded without them (`xmem::pages_written`).
-        if super::xmem::stream_notice() {
-            victory_gpu::kernel_will_write(request.destination as usize, len);
-        } else {
+        // `KernelWrite::drop` already notified `remapped_with_aliases` after
+        // the write completed; only call `title_memory_written` when
+        // `VICTORY_STREAM_NOTICE=0`.
+        if !super::xmem::stream_notice() {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
         return filled;
@@ -1796,7 +1795,7 @@ fn into_pages(
             tries += 1;
             written = super::xmem::write_physical(pages, offset, &data[..n]);
         }
-        if data.capacity() > 2 << 20 {
+        if data.capacity() > 8 << 20 {
             data.clear();
             data.shrink_to_fit();
         }

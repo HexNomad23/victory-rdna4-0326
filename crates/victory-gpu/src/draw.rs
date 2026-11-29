@@ -404,9 +404,14 @@ static BAKE_SOURCED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// Last frame on which `early_textures()` ran its per-frame pass so
-/// `heap_buffers()` skips running a duplicate full texture pass on `victory-list`.
+/// Last frame on which `early_textures()` claimed / completed its per-frame
+/// pass (along with the heap pointer and `texture_news().0` write counter at
+/// completion) so `heap_buffers()` only skips `heap_textures()` when the pass
+/// actually completed on the same heap with zero new mid-frame descriptor writes.
 static EARLY_TEXTURES_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static EARLY_TEXTURES_DONE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static EARLY_TEXTURES_DONE_HEAP: AtomicU64 = AtomicU64::new(0);
+static EARLY_TEXTURES_DONE_WRITES: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Whether a buffer range a shader names through an unordered access view
 /// is given to shaders as written (snapshot before the submission, compare
@@ -2617,10 +2622,18 @@ impl State {
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
         // Avoid running a second full `heap_textures()` pass inside
-        // `heap_buffers()` when `early_textures()` ALREADY ran this frame on
-        // `victory-list`: just flush completed async copy-queue flips (<= 1 ms).
+        // `heap_buffers()` ONLY when `early_textures()` has already COMPLETED
+        // this frame on the SAME heap AND no new texture descriptor writes
+        // arrived mid-frame since it finished; otherwise run bounded
+        // `heap_textures()` so mid-frame writes never stall for +33 ms.
         let prev_budget = PASS_BUDGET.get();
-        if frame > 60 && prev_budget.is_none() && EARLY_TEXTURES_FRAME.load(Ordering::Relaxed) == frame {
+        let host_ptr = std::ptr::from_ref(host) as u64;
+        let early_fresh = frame > 60
+            && prev_budget.is_none()
+            && EARLY_TEXTURES_DONE_FRAME.load(Ordering::Acquire) == frame
+            && EARLY_TEXTURES_DONE_HEAP.load(Ordering::Relaxed) == host_ptr
+            && EARLY_TEXTURES_DONE_WRITES.load(Ordering::Relaxed) == host.texture_news().0;
+        if early_fresh {
             host.texture_slots_flip_until(Some(std::time::Instant::now() + std::time::Duration::from_millis(1)));
         } else {
             let bounded = frame > 60 && prev_budget.is_none();
@@ -2667,22 +2680,16 @@ impl State {
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
+        static BAKED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
-        let first = EARLY_TEXTURES_FRAME.load(Ordering::Relaxed) != frame
-            && EARLY_TEXTURES_FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
+        if BAKED_FRAME.load(Ordering::Relaxed) != frame
+            && BAKED_FRAME.swap(frame, Ordering::Relaxed) != frame
+        {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-        let budget = if bake && left > 0 {
-            // What a bake may read must be there now: up to 2 GiB.
-            Some((left, 2 << 30))
-        } else if first && early_ms > 0 {
-            Some((early_ms, 256 << 20))
-        } else {
-            None
-        };
-        if budget.is_none() && tables.is_none() {
+        let want_early = early_ms > 0 && EARLY_TEXTURES_FRAME.load(Ordering::Relaxed) != frame;
+        if !(bake && left > 0) && !want_early && tables.is_none() {
             return;
         }
         let Some(heap) = self
@@ -2697,6 +2704,22 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        // Claim `EARLY_TEXTURES_FRAME` ONLY after verifying a view heap is bound
+        // and `early_ms > 0` (prevents early-no-heap draws or `early_ms == 0`
+        // from locking out the entire frame).
+        let first = want_early
+            && EARLY_TEXTURES_FRAME.swap(frame, Ordering::Relaxed) != frame;
+        let budget = if bake && left > 0 {
+            // What a bake may read must be there now: up to 2 GiB.
+            Some((left, 2 << 30))
+        } else if first {
+            Some((early_ms, 256 << 20))
+        } else {
+            None
+        };
+        if budget.is_none() && tables.is_none() {
+            return;
+        }
         let bake = bake && left > 0;
         let mut budget = budget;
         if bake && !first && bake_exact() {
@@ -2744,6 +2767,11 @@ impl State {
         crate::texture::BAKING.set(false);
         PASS_BUDGET.set(None);
         PASS_SOURCES.set(None);
+        if first {
+            EARLY_TEXTURES_DONE_HEAP.store(std::ptr::from_ref(host) as u64, Ordering::Relaxed);
+            EARLY_TEXTURES_DONE_WRITES.store(host.texture_news().0, Ordering::Relaxed);
+            EARLY_TEXTURES_DONE_FRAME.store(frame, Ordering::Release);
+        }
         if let Some(sources) = &sources {
             let done = PASS_SOURCED.get();
             BAKE_SOURCED_BYTES.fetch_add(done[1], Ordering::Relaxed);
@@ -3558,9 +3586,34 @@ impl State {
             // yet, makes it anew. (Kept for those until now: every partly
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
-            // Skip synchronous 48 KiB `fingerprint()` when `ahead` took the
-            // upload: hashing on `victory-list` before `ahead` detiles wastes
-            // 5-10 ms/frame and triggers false-positive re-upload races.
+            // Schedule off-thread fingerprint + recheck for `ahead`-uploaded
+            // bindless textures inside `job.then` (zero `victory-list` cost,
+            // prevents CPU-written UI/video/procedural textures from freezing
+            // forever under `VICTORY_UPLOAD_AHEAD=1`).
+            let ahead_recheck = if again.is_none()
+                && heap_recheck()
+                && let Some(crate::texture::ahead::Taken::New(job) | crate::texture::ahead::Taken::Known(job)) = &ahead
+            {
+                let (at, len) = job.memory();
+                if at != 0 && len != 0 {
+                    let (at, len) = (at as u64, len as u64);
+                    let heap_ptr = std::ptr::from_ref(host) as usize;
+                    let due_frame = frame + again_in;
+                    job.then(move || {
+                        let print = crate::texture::fingerprint(at, len);
+                        crate::descriptor::for_each_view_heap(|h| {
+                            if std::ptr::from_ref(h) as usize == heap_ptr {
+                                h.texture_slot_recheck(index, write, due_frame, (at, len), print, 0, frame);
+                            }
+                        });
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             let memory = if again.is_none() && ahead.is_none() && heap_recheck() {
                 crate::texture::staged_memory(resource)
             } else {
@@ -3581,7 +3634,8 @@ impl State {
                     let print = crate::texture::fingerprint(at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
-                None => host.texture_slot_done(index, write, again),
+                None if !ahead_recheck => host.texture_slot_done(index, write, again),
+                None => host.texture_slot_done(index, write, None),
             }
         }
         if baking && served {

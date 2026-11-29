@@ -855,9 +855,35 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
     runs
 }
 
+/// Registered `xmem` placeholder address reservations `[base, end)`:
+/// allows `shown_bytes()` to return `Some(0)` instead of `None` for unmapped
+/// streamed-out texture slots inside placeholder heaps (eliminating 2x
+/// `K32QueryWorkingSetEx` syscalls + 2x AV/VEH traps per unmapped slot).
+static PLACEHOLDERS: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+pub fn note_placeholder(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut list = PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner());
+    if !list.iter().any(|&(a, b)| a <= at && end <= b) {
+        list.push((at, end));
+    }
+}
+
+pub(crate) fn in_placeholder(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    let list = PLACEHOLDERS.read().unwrap_or_else(|e| e.into_inner());
+    list.iter().any(|&(a, b)| at >= a && end <= b)
+}
+
 /// How many bytes of `[at, at + len)` views of physical pages show; `None`
-/// if no view touches it (nothing is mapped there, or memory of another
-/// kind). The runtime's own record of what it mapped: no question to the
+/// if no view touches it and it is not inside a registered placeholder
+/// reservation. The runtime's own record of what it mapped: no question to the
 /// host.
 pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
     let end = at.saturating_add(len);
@@ -872,7 +898,14 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
             any = true;
         }
     }
-    any.then_some(there)
+    drop(v);
+    if any {
+        Some(there)
+    } else if in_placeholder(at, len) {
+        Some(0)
+    } else {
+        None
+    }
 }
 
 /// What of `[at, at + len)` views of physical pages show, in order, pieces

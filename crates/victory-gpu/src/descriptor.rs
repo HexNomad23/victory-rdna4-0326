@@ -1010,19 +1010,22 @@ pub(crate) fn release_dynamic_many(entries: &[(usize, u32, u32)]) {
     }
 }
 
-/// Runs `f` with the host heap of the title's largest view heap, if there is
-/// one (nothing is waited for).
+/// Runs `f` on every shader-visible view heap (used by `flip_now()` and
+/// off-thread `ahead` recheck callbacks so secondary view heaps are never blind).
 #[cfg(windows)]
-pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<T> {
-    let heaps = SHADER_HEAPS.try_read().ok()?;
-    let host = heaps
-        .iter()
-        // SAFETY: registered heaps are live (removed when dropped).
-        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
-        .filter(|heap| !heap.samplers())
-        .filter_map(|heap| heap.host.get()?.as_ref())
-        .max_by_key(|host| host.count())?;
-    Some(f(host))
+pub(crate) fn for_each_view_heap(mut f: impl FnMut(&host::HostHeap)) {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return;
+    };
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `heaps` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            f(host);
+        }
+    }
 }
 
 /// Makes dynamic slot `index` of the host heap behind the title heap at
@@ -1124,8 +1127,7 @@ impl RtvRecord {
     pub(crate) fn desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 4;
-        self.host_desc(TEXTURE_2D)
+        self.host_desc(false)
     }
 
     /// The depth view description in the host's type (the same layout).
@@ -1133,27 +1135,38 @@ impl RtvRecord {
     pub(crate) fn depth_desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
+        self.host_desc(true)
     }
 
     /// The description words as a host type, the format as the host has it.
-    /// Without one, a typeless host copy gets a 2D view (`dimension`) in
-    /// the title's format, which the host needs spelled out.
+    /// Without one (or with `Format == DXGI_FORMAT_UNKNOWN`), a typeless host
+    /// copy gets the resource's real dimension and typed format.
     #[cfg(windows)]
-    fn host_desc<T>(&self, dimension: u32) -> Option<T> {
+    fn host_desc<T>(&self, dsv: bool) -> Option<T> {
         assert!(size_of::<T>() <= size_of::<[u32; 6]>());
         let mut words = if self.described != 0 {
-            self.desc
+            let mut w = self.desc;
+            if w[0] == 0
+                && let Some(fmt) = crate::resource::view_format(self.resource)
+            {
+                w[0] = fmt;
+            }
+            w
         } else {
-            [
-                crate::resource::view_format(self.resource)?,
-                dimension,
-                0,
-                0,
-                0,
-                0,
-            ]
+            let fmt = crate::resource::view_format(self.resource)?;
+            let dim = crate::resource::rtv_dsv_dimension(self.resource, dsv);
+            let mut w = [fmt, dim, 0, 0, 0, 0];
+            // Array/3D null-desc views cover all slices (`ArraySize`/`WSize = u32::MAX`).
+            if (!dsv && matches!(dim, 3 | 5 | 7 | 8)) || (dsv && matches!(dim, 2 | 4 | 6)) {
+                let size_word = match (dsv, dim) {
+                    (false, 5 | 8) | (true, 4) => 4, // Texture2DArray/3D RTV or 2DArray DSV
+                    (false, 3) | (true, 2) => 4,     // Texture1DArray
+                    (false, 7) | (true, 6) => 3,     // Texture2DMSArray
+                    _ => 4,
+                };
+                w[size_word] = u32::MAX;
+            }
+            w
         };
         // A target or depth view: of a target, in its stand-in format.
         words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));

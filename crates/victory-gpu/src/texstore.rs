@@ -189,12 +189,25 @@ fn store() -> Option<&'static Store> {
         .get_or_init(|| {
             let folder = PathBuf::from(std::env::var_os("VICTORY_TEXTURE_STORE").filter(|v| !v.is_empty() && v != "0")?);
             std::fs::create_dir_all(&folder).ok()?;
-            let mut index = HashMap::new();
+            let mut index: HashMap<Key, Entry> = HashMap::new();
             let mut seen = std::collections::HashSet::new();
             if let Ok(text) = std::fs::read_to_string(folder.join("index.txt")) {
                 for (key, entry) in text.lines().filter_map(parse_line) {
-                    seen.insert(entry.loc.blob);
-                    index.insert(key, entry);
+                    if entry.loc.blob != 0 {
+                        seen.insert(entry.loc.blob);
+                    }
+                    match index.get_mut(&key) {
+                        Some(prev) if prev.loc.blob != entry.loc.blob => {
+                            // Two distinct textures shared this mip-tail prefix:
+                            // tombstone the key so lookup never serves the wrong mip 0.
+                            prev.loc.blob = 0;
+                            prev.loc.len = 0;
+                        }
+                        Some(_) => {}
+                        None => {
+                            index.insert(key, entry);
+                        }
+                    }
                 }
             }
             STATS[0].store(index.len() as u64, Relaxed);
@@ -247,12 +260,25 @@ fn store() -> Option<&'static Store> {
                         *pack_off = offset + u64::from(len);
                         STATS[5].fetch_add(u64::from(len), Relaxed);
                         let loc = BlobRef { blob, pack: *pack_id, offset, len };
-                        let entries: Vec<(Key, Entry)> =
-                            made_keys.into_iter().map(|k| (k, Entry { loc, levels: k.level })).collect();
+                        let mut entries: Vec<(Key, Entry)> = Vec::with_capacity(made_keys.len());
                         {
                             let mut index = store.index.lock().unwrap_or_else(|e| e.into_inner());
-                            for (k, e) in &entries {
-                                index.insert(*k, *e);
+                            for k in made_keys {
+                                let new_entry = Entry { loc, levels: k.level };
+                                match index.get_mut(&k) {
+                                    Some(prev) if prev.loc.blob != loc.blob => {
+                                        if prev.loc.blob != 0 {
+                                            prev.loc.blob = 0;
+                                            prev.loc.len = 0;
+                                            entries.push((k, *prev));
+                                        }
+                                    }
+                                    Some(_) => {}
+                                    None => {
+                                        index.insert(k, new_entry);
+                                        entries.push((k, new_entry));
+                                    }
+                                }
                             }
                         }
                         if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= kept_limit() {
@@ -298,6 +324,36 @@ pub(crate) fn key_levels(layout: &victory_formats::texture::Layout, mips: u32) -
         .collect()
 }
 
+/// Rejects all-zero and ultra-low-entropy (solid/uniform) texture byte slices
+/// so `texstore` never indexes or prefills ambiguous solid/unfilled buffers.
+pub(crate) fn is_usable_sample(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 {
+        return false;
+    }
+    let blocks = bytes.len() / 16;
+    let step = (blocks / 256).max(1);
+    let mut distinct = [0u128; 4];
+    let mut count = 0usize;
+    let mut any_nonzero = false;
+    let mut idx = 0usize;
+    while idx < blocks {
+        let off = idx * 16;
+        let block = u128::from_le_bytes(bytes[off..off + 16].try_into().unwrap());
+        if block != 0 {
+            any_nonzero = true;
+        }
+        if !distinct[..count].contains(&block) {
+            distinct[count] = block;
+            count += 1;
+            if count == 4 && any_nonzero {
+                return true;
+            }
+        }
+        idx += step;
+    }
+    false
+}
+
 /// A texture of `shape` was read whole: `tiled` is its memory (all levels),
 /// `parts` where the host lays out each of its levels (offset, row pitch,
 /// rows). Detiled and kept on the store's thread, unless that content is
@@ -306,8 +362,11 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     let Some(store) = store() else {
         return;
     };
+    if STATS[5].load(Relaxed) >= disk_limit() || !is_usable_sample(tiled) {
+        return;
+    }
     let blob = crate::texture::digest(tiled).0;
-    if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(blob) {
+    if blob == 0 || !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(blob) {
         return;
     }
     let job = Job { shape, layout: layout.clone(), tiled: tiled.to_vec(), parts, blob };
@@ -332,12 +391,18 @@ fn detile_job(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<Key>)>
     let end = parts.get(top as usize)?.0 as usize;
     let made: Vec<Key> = keys
         .iter()
-        .filter(|&&(_, bytes)| bytes as usize <= tiled.len())
+        .filter(|&&(_, bytes)| {
+            let len = bytes as usize;
+            len <= tiled.len() && is_usable_sample(&tiled[..len])
+        })
         .map(|&(level, bytes)| Key { shape, level, digest: crate::texture::digest(&tiled[..bytes as usize]).0 })
         .collect();
+    if made.is_empty() {
+        return None;
+    }
     {
         let index = store.index.lock().unwrap_or_else(|e| e.into_inner());
-        if made.iter().all(|k| index.contains_key(k)) {
+        if made.iter().all(|k| index.get(k).is_some_and(|e| e.loc.blob == blob || e.loc.blob == 0)) {
             return None;
         }
     }
@@ -348,6 +413,9 @@ fn detile_job(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<Key>)>
         let len = (pitch * rows).min(end.saturating_sub(at));
         layout.detile(&tiled, i as u32, 0, &mut levels[at..at + len], pitch, len).ok()?;
     }
+    if !is_usable_sample(&levels) {
+        return None;
+    }
     Some((blob, Arc::new(levels), made))
 }
 
@@ -356,10 +424,13 @@ fn detile_job(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<Key>)>
 /// [`BlobRef`] so an async `uploads ahead` worker can load and copy it off-thread.
 pub(crate) fn lookup(shape: Shape, level: u32, smaller: &[u8]) -> Option<BlobRef> {
     let store = store()?;
+    if !is_usable_sample(smaller) {
+        return None;
+    }
     STATS[2].fetch_add(1, Relaxed);
     let key = Key { shape, level, digest: crate::texture::digest(smaller).0 };
     let entry = *store.index.lock().unwrap_or_else(|e| e.into_inner()).get(&key)?;
-    if entry.levels != level {
+    if entry.levels != level || entry.loc.blob == 0 {
         return None;
     }
     STATS[3].fetch_add(1, Relaxed);

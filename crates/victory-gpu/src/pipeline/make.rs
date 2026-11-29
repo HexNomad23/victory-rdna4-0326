@@ -36,6 +36,8 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// Taken by a worker while actively requested by a live draw/dispatch.
+    was_requested: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -69,6 +71,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            was_requested: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -690,6 +693,7 @@ impl Queue {
             }
         }
         let p = p?;
+        p.was_requested.store(p.queue_state.load(Ordering::Relaxed) >= REQUESTED, Ordering::Relaxed);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
@@ -791,28 +795,40 @@ fn spawn_worker(screens_only: bool) -> bool {
             // from `DxcCache` / library BEFORE gameplay begins, then permanently
             // auto-demote to LOWEST once the initial wave drains.
             let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-            let mut demoted = !lowest;
             // SAFETY: a plain call on our own thread.
-            unsafe {
+            let mut cur_prio = unsafe {
                 use windows::Win32::System::Threading::*;
                 let priority = if !lowest {
                     THREAD_PRIORITY_BELOW_NORMAL
                 } else if boot_loading() {
                     THREAD_PRIORITY_NORMAL
                 } else {
-                    demoted = true;
                     THREAD_PRIORITY_LOWEST
                 };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
-            }
+                priority.0
+            };
             loop {
                 let p = next(screens_only);
-                if !demoted && !boot_loading() {
-                    demoted = true;
+                if lowest {
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                        // Keep live-draw `REQUESTED` PSOs at BELOW_NORMAL so
+                        // `DxcCache` hits (<1 ms) finish well inside the wait
+                        // budget while driving; keep background `EARLY`/`SLOW`
+                        // pre-builds at LOWEST once boot loading finishes.
+                        let target = if boot_loading() {
+                            THREAD_PRIORITY_NORMAL
+                        } else if p.was_requested.load(Ordering::Relaxed) {
+                            THREAD_PRIORITY_BELOW_NORMAL
+                        } else {
+                            THREAD_PRIORITY_LOWEST
+                        };
+                        if target.0 != cur_prio {
+                            let _ = SetThreadPriority(GetCurrentThread(), target);
+                            cur_prio = target.0;
+                        }
                     }
                 }
                 {

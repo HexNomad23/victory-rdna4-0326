@@ -60,8 +60,8 @@ impl Swizzle {
         Some(match self.0 {
             0 => 0,
             1 | 2 => 8,
-            5 | 6 | 21..=23 => 12,
-            9 | 10 | 17 | 18 | 24..=27 => 16,
+            4..=7 | 20..=23 => 12,
+            8..=11 | 16..=19 | 24..=27 => 16,
             _ => return None,
         })
     }
@@ -348,7 +348,7 @@ impl Layout {
         let element_log2 = d.element_bytes.trailing_zeros();
         let bpe = u64::from(d.element_bytes);
         let block_bytes = 1u64 << block_log2;
-        let thick = d.dimension == Dimension::Tex3d && (d.swizzle.standard() || d.swizzle.display());
+        let thick = d.dimension == Dimension::Tex3d && (d.swizzle.standard() || d.swizzle.z_order());
         let block = if thick {
             // ComputeThickBlockDimension
             let amp = (block_log2 - 10) / 3;
@@ -842,10 +842,10 @@ pub fn format(dxgi: u32) -> Option<Format> {
         1..=4 => (16, 1, false),
         9..=18 => (8, 1, false),
         19..=22 | 44..=47 => (4, 1, true),
-        23..=43 | 67 | 87..=93 | 116 | 117 => (4, 1, false),
+        23..=43 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1, false),
         48..=59 | 85 | 86 | 115 => (2, 1, false),
         118..=120 => (2, 1, true),
-        60..=65 => (1, 1, false),
+        60..=65 | 190 => (1, 1, false),
         70..=72 | 79..=81 => (8, 4, false),
         73..=78 | 82..=84 | 94..=99 => (16, 4, false),
         _ => return None,

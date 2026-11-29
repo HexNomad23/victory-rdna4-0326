@@ -3551,6 +3551,40 @@ pub fn writing(at: usize, len: usize) {
     remapped_with_aliases(at, len);
 }
 
+/// Batched notification for `xmem::pages_written` where `ranges` ALREADY
+/// includes every mapped virtual alias of those physical pages: skips the N^2
+/// `shown_elsewhere` walk and takes `guards_timed()` at most once for ranges
+/// that overlap `PROTECTED`.
+pub fn pages_written_direct(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let need_open = !light()
+        || ranges.iter().any(|&(at, len)| {
+            len != 0 && PROTECTED.any(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK))
+        });
+    if need_open {
+        let g = guards_timed();
+        for &(at, len) in ranges {
+            if len != 0 {
+                let opened = open(&g, at, at.saturating_add(len));
+                #[cfg(feature = "diagnostics")]
+                {
+                    let last = at.saturating_add(len).div_ceil(BLOCK);
+                    tally(6, opened as u64);
+                    crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
+                }
+                let _ = opened;
+            }
+        }
+    }
+    for &(at, len) in ranges {
+        if len != 0 {
+            crate::descriptor::host::remapped(at, len);
+        }
+    }
+}
+
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
 pub struct KernelWrite(usize, usize, usize, usize);
@@ -3563,39 +3597,49 @@ pub struct KernelWrite(usize, usize, usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
+    // Fast lock-free early-out when `[at, at + len)` is not protected, not a
+    // published/known hole, and not view/placeholder memory: avoids 2x exclusive
+    // `GUARDS.write()` locks per DirectStorage/ReadFile call!
+    let need_guard = len != 0
+        && (!light()
+            || PROTECTED.any(first, last)
+            || PUBLISHED.any(first, last)
+            || crate::inplace::in_placeholder(at, len)
+            || crate::inplace::shown_bytes(at, len).is_some());
+    if need_guard {
         let mut g = guards_timed();
         open(&g, at, at.saturating_add(len));
-        if len != 0 {
-            // Nothing known of them stands while they are left alone.
-            let absent: Vec<usize> = g.absent.range(first..last).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
-                    PUBLISHED.clear(block);
-                }
+        // Nothing known of them stands while they are left alone.
+        let absent: Vec<usize> = g.absent.range(first..last).collect();
+        for block in absent {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
             }
-            g.kernel.push((first, last));
         }
+        g.kernel.push((first, last));
     }
     remapped_with_aliases(at, len);
-    KernelWrite(first, if len == 0 { first } else { last }, at, len)
+    if need_guard {
+        KernelWrite(first, last, at, len)
+    } else {
+        KernelWrite(0, 0, at, len)
+    }
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
-        if self.0 == self.1 {
-            return;
-        }
-        {
+        if self.0 != self.1 {
             let mut g = guards();
             if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
                 g.kernel.swap_remove(i);
             }
         }
-        // Notify AFTER the kernel read finishes so freshly written bytes
-        // trigger upload immediately (and at all physical-page aliases).
-        remapped_with_aliases(self.2, self.3);
+        if self.3 != 0 {
+            // Notify AFTER the kernel read finishes so freshly written bytes
+            // trigger upload immediately (and at all physical-page aliases).
+            remapped_with_aliases(self.2, self.3);
+        }
     }
 }
 

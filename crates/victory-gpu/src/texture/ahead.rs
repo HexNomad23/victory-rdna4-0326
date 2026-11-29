@@ -155,6 +155,14 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         return turned_down();
     }
     let _ = crate::residency::take_staging_deferred();
+    // Clamp `first` down to `prefill.levels` so `[0..levels)` and `[first..mips)`
+    // never leave an unuploaded mip gap full of recycled VRAM.
+    let first = copy
+        .prefill
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(first, |&(levels, _)| first.min(levels));
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
@@ -193,10 +201,11 @@ pub(crate) fn send(job: &Arc<Job>) {
     QUEUE.1.notify_one();
 }
 
-/// Lock-free check whether `copy` already has an async copy-queue upload in
-/// flight (used by non-bake `upload_from` to skip blocking `victory-list`).
-pub(crate) fn is_pending(copy: &HostTexture) -> bool {
-    copy.ahead.load(Relaxed) == PENDING
+impl Job {
+    /// Title memory `(address, bytes)` covered by this upload job.
+    pub(crate) fn memory(&self) -> (usize, usize) {
+        self.staging.memory()
+    }
 }
 
 /// A list is about to record an upload into `copy`: one on its way here runs
@@ -500,30 +509,51 @@ impl Job {
 
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let mut ready_jobs = Vec::with_capacity(jobs.len());
     for job in &jobs {
-        if let Some(prefill) = job.prefill_staged.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            job.copy.prefilled.store(prefill.levels, Relaxed);
-            crate::texstore::PREFILLED.fetch_add(1, Relaxed);
-            crate::texlate::whole(job.resource);
-            // `prefill` drops here after the copy fence completed, returning
-            // its `StagingPiece` back to `pool::STAGING`.
+        let short_zero = job.staging.short_zero.load(Acquire);
+        let prefilled_levels = if let Some(prefill) = job.prefill_staged.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if !short_zero {
+                job.copy.prefilled.store(prefill.levels, Release);
+                crate::texstore::PREFILLED.fetch_add(1, Relaxed);
+                crate::texlate::whole(job.resource);
+                prefill.levels
+            } else {
+                0
+            }
+        } else {
+            job.copy.prefilled.load(Acquire)
+        };
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        if short_zero {
+            // Transient `got == 0` remap read: leave neutral/kept view in place
+            // and reset `ahead = NONE` so `read_short` retries cleanly instead
+            // of flashing solid black onto live slots!
+            job.staging.dirty.store(true, Relaxed);
+            job.copy.ahead.store(NONE, Release);
+            continue;
         }
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.uploaded_after.store(0, std::sync::atomic::Ordering::Release);
-        job.copy.ahead.store(DONE, Relaxed);
-        if job.copy.grown.swap(false, Relaxed) {
+        let covered = if prefilled_levels >= job.staging.first { 0 } else { job.staging.first };
+        job.copy.uploaded_from.fetch_min(covered, Release);
+        job.copy.uploaded_after.store(0, Release);
+        job.copy.ahead.store(DONE, Release);
+        if (job.staging.first == job.staging.level0 || prefilled_levels >= job.staging.first)
+            && job.copy.grown.swap(false, Relaxed)
+        {
             crate::descriptor::host::levels_changed(job.staging.memory as u64);
         }
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        ready_jobs.push(job);
     }
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
         LANDED.notify_all();
     }
-    for job in &jobs {
+    for job in ready_jobs {
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;

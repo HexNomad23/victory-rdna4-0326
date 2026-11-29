@@ -446,7 +446,11 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        // Ensure the host D3D12 device exists (populating `host_settings`)
+        // BEFORE translating any shader so a failed headless device never
+        // writes garbage `[0, 0, 0, 0]` translations into the shader cache.
+        let host = host()?;
+        if mesh.is_some() && !host.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         {
@@ -455,7 +459,6 @@ impl HostPipeline {
                 s.translated()?;
             }
         }
-        let host = host()?;
 
         let aniso_point_mip_supported = host.aniso_point_mip;
 

@@ -367,14 +367,26 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
+/// Whether a host D3D12 device is available in this process.
+pub fn has_host() -> bool {
+    crate::host::host().is_some()
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// there is one. Returns `false` if `require_host` is true and no host D3D12
+/// device could be created.
+pub fn make(dir: &Path, which: &[usize], require_host: bool, mut each: impl FnMut(usize, Option<(f64, bool)>)) -> bool {
+    // Fail fast before walking/translating any shaders if the parent confirmed
+    // a GPU exists yet this worker failed to initialize D3D12 (e.g. AMD
+    // concurrent device limit -> DXGI_ERROR_DEVICE_REMOVED).
+    if require_host && crate::host::host().is_none() {
+        return false;
+    }
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return true };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -398,6 +410,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+    true
 }
 
 #[allow(clippy::type_complexity)]

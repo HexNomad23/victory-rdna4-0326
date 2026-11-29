@@ -529,14 +529,15 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
         if lo < hi {
             COPIES[0].fetch_add(1, Relaxed);
-            // Each slot whose first word now lies in the copy and is a view's.
+            // Mark every slot whose 16-byte header overlaps `[lo, hi)` —
+            // including overwrites with zeros/non-view bytes and 4..15 byte
+            // partial copies — so cleared/reused slots never go stale until
+            // the 1-page/frame fallback scanner wraps around.
             let mut slot = (lo - start) / 32;
             let mut marked = 0;
-            while start + slot * 32 + 16 <= hi {
+            while start + slot * 32 < hi {
                 let at = start + slot * 32;
-                // SAFETY: just written by the copy, inside the heap.
-                let head = unsafe { (at as *const [u32; 4]).read_unaligned() };
-                if crate::descriptor::is_valid_view_header(head) {
+                if lo < at + 16 {
                     mark_slot(slot as usize);
                     marked += 1;
                 }

@@ -608,7 +608,9 @@ fn window_mapped_most() -> u64 {
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
-/// to be there ([`window_mapped_most`]).
+/// to be there ([`window_mapped_most`]). Reuses GPU-quarantined ReBAR windows
+/// from `LOOSE_BAR_POOL` first so driving across districts never leaks or
+/// thrashes `CreateCommittedResource` on `GPU_UPLOAD` heaps.
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let most = window_mapped_most();
     if most == 0 {
@@ -623,6 +625,16 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
+    }
+    if let Some(recycled) = pop_loose_bar_pool(size) {
+        let data = recycled.data as *mut u8;
+        if recycled.dirty_len > 0 {
+            let clear = (recycled.dirty_len as usize).min(size as usize);
+            // SAFETY: `data` is persistently mapped ReBAR GPU_UPLOAD memory,
+            // graduated past frame quarantine and GPU retirement.
+            unsafe { std::ptr::write_bytes(data, 0, clear) };
+        }
+        return Some((recycled.buffer, data));
     }
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
@@ -3268,6 +3280,41 @@ pub(crate) fn let_go_idle() {
         // Recycle plain loose `shared_buffer`s through GPU quarantine so
         // streaming across Leonida does not thrash `CreateCommittedResource`.
         recycle_or_retire_loose(shadow);
+    }
+    // Separate LRU eviction pass for idle ReBAR `GPU_UPLOAD` windows (`s.mapped`):
+    // prevents starting-district windows from permanently occupying the entire
+    // `VICTORY_WINDOWS_BAR_MB` budget so new driving districts ALWAYS get 640 GB/s
+    // GDDR6 ReBAR windows instead of spilling to host RAM!
+    let bar_most = window_mapped_most();
+    if bar_most > 0 && WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) > bar_most * 3 / 4 {
+        let bar_target = bar_most * 3 / 4;
+        let bar_gone: Vec<Arc<Shadow>> = {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
+                .iter()
+                .filter(|(_, s)| {
+                    s.place.is_none()
+                        && s.mapped
+                        && Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), 8_000, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(&key, s)| (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len))
+                .collect();
+            eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+            let entries: Vec<(u64, u64, usize)> = eligible.iter().map(|&(used, _, id, len)| (used, len, id)).collect();
+            let victims = window_victims(&entries, bar_target);
+            if !victims.is_empty() {
+                LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+                SHADOW_EVICTED.fetch_add(1, Ordering::SeqCst);
+            }
+            victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+        };
+        for shadow in bar_gone {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            recycle_or_retire_loose(shadow);
+        }
     }
 }
 
@@ -6193,8 +6240,24 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 /// (reuses exact-size 256 KiB..4 MiB buffers so driving across streaming zones
 /// does not thrash `CreateCommittedResource`/`MakeResident`).
 static LOOSE_POOL: Mutex<ExactPool<RecycledBuffer>> = Mutex::new(ExactPool::new());
-const LOOSE_POOL_MAX_BYTES: u64 = 64 << 20;
+const LOOSE_POOL_MAX_BYTES: u64 = 256 << 20;
 const LOOSE_POOL_MAX_ITEM: u64 = 4 << 20;
+
+/// GPU-quarantined recycling pool for evicted ReBAR `GPU_UPLOAD` loose windows
+/// (zero host RAM; keeps fast GDDR6 windows cycling seamlessly across districts).
+static LOOSE_BAR_POOL: Mutex<ExactPool<RecycledBuffer>> = Mutex::new(ExactPool::new());
+const LOOSE_BAR_POOL_MAX_BYTES: u64 = 128 << 20;
+
+fn pop_loose_bar_pool(len: u64) -> Option<RecycledBuffer> {
+    if len == 0 || len > LOOSE_POOL_MAX_ITEM {
+        return None;
+    }
+    let clock = ExactClock::now();
+    LOOSE_BAR_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_ready(len, clock.frame, clock.finished_sub)
+}
 
 fn pop_loose_pool(len: u64) -> Option<RecycledBuffer> {
     if len == 0 || len > LOOSE_POOL_MAX_ITEM {
@@ -6210,33 +6273,48 @@ fn pop_loose_pool(len: u64) -> Option<RecycledBuffer> {
 fn recycle_or_retire_loose(shadow: Arc<Shadow>) {
     if shadow.place.is_none()
         && shadow.card.is_none()
-        && !shadow.mapped
         && shadow.len <= LOOSE_POOL_MAX_ITEM
         && !crate::residency::upload_refused()
         && Arc::strong_count(&shadow) == 1
         && crate::host::references(&shadow.buffer) == 1
     {
-        let limit = if crate::residency::critical_commit() {
-            16 << 20
-        } else if crate::residency::pressured() {
-            48 << 20
-        } else {
-            LOOSE_POOL_MAX_BYTES
-        };
         let clock = ExactClock::now();
         let retired_sub = clock.started_sub.saturating_add(clock.queued_sub);
-        let mut pool = LOOSE_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.graduate(clock.frame, clock.finished_sub);
-        if pool.bytes.saturating_add(shadow.len) <= limit {
-            let len = shadow.len;
-            let recycled = RecycledBuffer {
-                buffer: shadow.buffer.clone(),
-                data: shadow.data as usize,
-                dirty_len: len,
+        if shadow.mapped {
+            let mut pool = LOOSE_BAR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.graduate(clock.frame, clock.finished_sub);
+            if pool.bytes.saturating_add(shadow.len) <= LOOSE_BAR_POOL_MAX_BYTES {
+                let len = shadow.len;
+                let recycled = RecycledBuffer {
+                    buffer: shadow.buffer.clone(),
+                    data: shadow.data as usize,
+                    dirty_len: len,
+                };
+                drop(shadow);
+                let _ = pool.push_quarantine(clock.frame, retired_sub, len, recycled, LOOSE_BAR_POOL_MAX_BYTES);
+                return;
+            }
+        } else {
+            let limit = if crate::residency::critical_commit() {
+                16 << 20
+            } else if crate::residency::pressured() {
+                64 << 20
+            } else {
+                LOOSE_POOL_MAX_BYTES
             };
-            drop(shadow);
-            let _ = pool.push_quarantine(clock.frame, retired_sub, len, recycled, limit);
-            return;
+            let mut pool = LOOSE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.graduate(clock.frame, clock.finished_sub);
+            if pool.bytes.saturating_add(shadow.len) <= limit {
+                let len = shadow.len;
+                let recycled = RecycledBuffer {
+                    buffer: shadow.buffer.clone(),
+                    data: shadow.data as usize,
+                    dirty_len: len,
+                };
+                drop(shadow);
+                let _ = pool.push_quarantine(clock.frame, retired_sub, len, recycled, limit);
+                return;
+            }
         }
     }
     crate::host::retire(shadow);
@@ -6253,13 +6331,25 @@ fn trim_loose_pool(pressured: bool) {
         } else if critical {
             pool.trim_ready_to(16 << 20)
         } else if pressured {
-            pool.trim_ready_to(32 << 20)
+            pool.trim_ready_to(64 << 20)
         } else {
             Vec::new()
         }
     };
     if !drained.is_empty() {
         crate::host::drop_async(drained);
+    }
+    let bar_drained = {
+        let mut pool = LOOSE_BAR_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.graduate(clock.frame, clock.finished_sub);
+        if crate::residency::upload_refused() {
+            pool.trim_ready_to(0)
+        } else {
+            Vec::new()
+        }
+    };
+    if !bar_drained.is_empty() {
+        crate::host::drop_async(bar_drained);
     }
 }
 

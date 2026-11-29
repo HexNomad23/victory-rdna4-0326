@@ -140,6 +140,8 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
     let swizzle = match desc.layout {
         0 => suggested(desc),
         ROW_MAJOR => Swizzle::LINEAR,
+        2 => suggested(desc),
+        3 => Swizzle::SW_64KB_S,
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
     };

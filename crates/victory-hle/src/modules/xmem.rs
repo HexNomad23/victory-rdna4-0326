@@ -191,8 +191,12 @@ pub extern "system" fn XMemVirtualAlloc(
             TITLE_VIRTUAL_COMMIT.fetch_add(newly, Ordering::Relaxed);
         }
     }
-    if !at.is_null() && !placeholder {
-        victory_gpu::title_memory_allocated(at as usize, size);
+    if !at.is_null() {
+        if placeholder {
+            victory_gpu::note_placeholder(at as usize, size);
+        } else {
+            victory_gpu::title_memory_allocated(at as usize, size);
+        }
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -1046,10 +1050,17 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
-    for (at, bytes) in shown_at(pages, offset, len) {
-        if stream_notice() {
-            victory_gpu::kernel_will_write(at, bytes);
-        } else {
+    let runs = shown_at(pages, offset, len);
+    if runs.is_empty() {
+        return;
+    }
+    if stream_notice() {
+        // `shown_at()` ALREADY returns every mapped virtual alias of these
+        // physical pages; use `pages_written_direct` to avoid the N^2
+        // `shown_elsewhere` storm and acquire `GUARDS.write()` at most once.
+        victory_gpu::pages_written_direct(&runs);
+    } else {
+        for (at, bytes) in runs {
             victory_gpu::title_memory_written(at, bytes, true);
         }
     }
@@ -1283,11 +1294,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    lift_thread();
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
     if port_on()
+        && base < (1usize << 32)
         && let Some(pages) = &pages
     {
         arrange(base, pages);
@@ -1377,7 +1390,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 fn scatter_single_locked(wanted: &[(usize, usize)]) -> bool {
     if port_on() {
         for &(base, page) in wanted {
-            if page != 0 {
+            if page != 0 && base < (1usize << 32) {
                 arrange(base, &[page]);
             }
         }
@@ -2084,16 +2097,24 @@ fn map_run(physical: &mut Physical, base: usize, run: usize, first: Slice) -> bo
         physical.views.insert(base, (len, first));
         return true;
     }
-    // Either a stale hole, split placeholders, or unsplit reservation:
-    // try coalescing silently, then direct silent map, and always fall back
-    // cleanly per-page so stale placeholder state can never return NULL.
-    let coalesced = counted(Call::Split, || unsafe {
-        VirtualFree(
-            base as *mut c_void,
-            len,
-            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
-        )
-    });
+    // Only attempt `MEM_COALESCE_PLACEHOLDERS` (which locks the process VAD)
+    // when `physical.holes` actually tracks a split hole overlapping `[base, base+len)`.
+    let has_split_hole = physical
+        .holes
+        .range(..base.saturating_add(len))
+        .next_back()
+        .is_some_and(|(&h_at, &h_len)| h_at.saturating_add(h_len) > base);
+    let coalesced = if has_split_hole {
+        counted(Call::Split, || unsafe {
+            VirtualFree(
+                base as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            )
+        })
+    } else {
+        0
+    };
     if coalesced != 0 {
         invalidate_holes(&mut physical.holes, base, len);
         if show_inner(base, len, &first, true, false) {

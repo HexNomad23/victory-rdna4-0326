@@ -44,12 +44,15 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     if sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
-    let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
+    let raw = memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| {
+        let tail = &data[offset..];
+        Container::parse(tail).ok()?;
+        let total = u32::from_le_bytes(tail.get(0x18..0x1c)?.try_into().ok()?) as usize;
+        Some(Source::Raw {
             offset,
-            data: &data[offset..],
-        });
+            data: tail.get(..total)?,
+        })
+    });
     out.extend(raw);
     out
 }

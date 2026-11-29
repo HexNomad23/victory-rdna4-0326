@@ -174,7 +174,9 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         0 if desc.flags & (RENDER_TARGET | UNORDERED_ACCESS) != 0 || desc.sample_count > 1 => Swizzle::SW_64KB_R_X,
         0 => Swizzle::SW_4KB_S,
         1 => Swizzle::LINEAR,
-        2 | 3 => Swizzle::SW_64KB_D,
+        2 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
+        2 if desc.flags & (RENDER_TARGET | UNORDERED_ACCESS) != 0 || desc.sample_count > 1 => Swizzle::SW_64KB_R_X,
+        2 | 3 => Swizzle::SW_64KB_S,
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
@@ -689,7 +691,7 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
-    format: u32,
+    pub(crate) format: u32,
     width: u32,
     height: u32,
     depth: u32,
@@ -716,6 +718,7 @@ impl PlacedFootprint {
         let pitch = row.max(1).next_multiple_of(256);
         let host = PlacedFootprint {
             offset: 0,
+            format: pc_format(self.format),
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
@@ -755,13 +758,15 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
     };
     let mip = index % mips;
     let plane = index / mips / slices;
-    let depth_stencil = matches!(desc.format, 19..=22 | 44..=47);
+    let depth_stencil_32 = matches!(desc.format, 19..=22 | 44..=47);
+    let depth_stencil_16 = matches!(desc.format, 118..=120);
     // Each plane contains all the mip levels and array slices. Depth and
     // stencil copies use separate formats and 512-byte row alignment.
-    let (format, pitch_alignment) = match (depth_stencil, plane) {
-        (true, 0) => (39, 512), // DXGI_FORMAT_R32_TYPELESS
-        (true, 1) => (60, 512), // DXGI_FORMAT_R8_TYPELESS
-        (false, 0) => (desc.format, PITCH),
+    let (format, pitch_alignment) = match (depth_stencil_32, depth_stencil_16, plane) {
+        (true, false, 0) => (39, 512), // DXGI_FORMAT_R32_TYPELESS
+        (false, true, 0) => (53, 512), // DXGI_FORMAT_R16_TYPELESS
+        (true, false, 1) | (false, true, 1) => (60, 512), // DXGI_FORMAT_R8_TYPELESS
+        (false, false, 0) => (desc.format, PITCH),
         _ => return None,
     };
     let (element, block) = element(format)?;
@@ -1204,6 +1209,10 @@ pub(crate) struct HostTexture {
     /// uploaded). Used by `mirror_after` / `draw.rs` so uploaded textures stop
     /// flashing the 1x1 neutral grey placeholder for 1000 ms (`pool::fresh`).
     pub(crate) uploaded_after: std::sync::atomic::AtomicU64,
+    /// Lowest title mip level actually uploaded into this host copy (`u32::MAX`
+    /// while no mip has completed yet; `0` once mip 0 or prefill `0..levels` is
+    /// resident). Prevents `ready_for_view()` from exposing unuploaded upper mips.
+    pub(crate) uploaded_from: std::sync::atomic::AtomicU32,
     /// Made whole from the store (`crate::texstore`): its levels below the
     /// first one title memory holds (lazy [`BlobRef`], loaded off-thread on
     /// `uploads ahead`), until copied; then how many levels were put in.
@@ -1648,6 +1657,41 @@ fn lazy() -> bool {
 fn fills(desc: &ResourceDesc) -> bool {
     const TARGET_DEPTH_UNORDERED: u32 = 0x7;
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
+}
+
+/// Default `D3D12_RTV_DIMENSION_*` or `D3D12_DSV_DIMENSION_*` inferred from
+/// title texture `this`'s immutable `ResourceDesc` (for `pDesc == NULL`).
+#[cfg(windows)]
+pub(crate) fn rtv_dsv_dimension(this: This, dsv: bool) -> u32 {
+    if this.is_null() {
+        return if dsv { 3 } else { 4 };
+    }
+    let d = &resource(this).desc;
+    if dsv {
+        match d.dimension {
+            2 => if d.depth_or_array_size > 1 { 2 } else { 1 }, // TEXTURE1DARRAY / TEXTURE1D
+            3 => match (d.sample_count > 1, d.depth_or_array_size > 1) {
+                (true, true) => 6,   // TEXTURE2DMSARRAY
+                (true, false) => 5,  // TEXTURE2DMS
+                (false, true) => 4,  // TEXTURE2DARRAY
+                (false, false) => 3, // TEXTURE2D
+            },
+            _ => 3,
+        }
+    } else {
+        match d.dimension {
+            1 => 1, // BUFFER
+            2 => if d.depth_or_array_size > 1 { 3 } else { 2 }, // TEXTURE1DARRAY / TEXTURE1D
+            3 => match (d.sample_count > 1, d.depth_or_array_size > 1) {
+                (true, true) => 7,   // TEXTURE2DMSARRAY
+                (true, false) => 6,  // TEXTURE2DMS
+                (false, true) => 5,  // TEXTURE2DARRAY
+                (false, false) => 4, // TEXTURE2D
+            },
+            4 => 8, // TEXTURE3D
+            _ => 4,
+        }
+    }
 }
 
 /// Default `D3D12_SRV_DIMENSION_*` value inferred from title texture `this`'s
@@ -2562,12 +2606,12 @@ impl HostTexture {
     /// it is GPU-filled rather than title-filled) and its backing pool block is
     /// mapped, so descriptors can show it directly without a neutral-grey wait.
     pub(crate) fn upload_ready(&self) -> bool {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        use std::sync::atomic::Ordering::Acquire;
         if !self.filled || (self.flags & 0x7) != 0 {
             return crate::pool::begun_before(&self.texture).is_none();
         }
-        if self.ahead.load(Relaxed) == crate::texture::ahead::DONE {
-            return true;
+        if self.ahead.load(Acquire) == crate::texture::ahead::DONE {
+            return crate::pool::begun_before(&self.texture).is_none();
         }
         let after = self.uploaded_after.load(Acquire);
         after <= crate::host::submissions().1 && crate::pool::begun_before(&self.texture).is_none()
@@ -2592,6 +2636,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             uploaded_after: std::sync::atomic::AtomicU64::new(u64::MAX),
+            uploaded_from: std::sync::atomic::AtomicU32::new(u32::MAX),
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
@@ -2620,6 +2665,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             uploaded_after: std::sync::atomic::AtomicU64::new(u64::MAX),
+            uploaded_from: std::sync::atomic::AtomicU32::new(u32::MAX),
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
@@ -2739,7 +2785,11 @@ pub(crate) fn ready_for_view(this: This, first: u32) -> bool {
         0
     };
     let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
-    made.as_ref().is_some_and(|(host, _)| host.upload_ready() && (host.base == 0 || host.base <= need))
+    made.as_ref().is_some_and(|(host, _)| {
+        host.upload_ready()
+            && (host.base == 0 || host.base <= need)
+            && host.uploaded_from.load(std::sync::atomic::Ordering::Acquire) <= need
+    })
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -2818,7 +2868,8 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())

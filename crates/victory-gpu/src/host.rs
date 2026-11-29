@@ -6065,16 +6065,21 @@ impl Host {
                     })
                     .collect();
                 // Record latest VRAM snapshot slots (plans are oldest -> newest, so
-                // a later flight's snapshot cleanly supersedes an earlier one).
+                // a later flight's snapshot cleanly supersedes an earlier one; if a
+                // later flight flagged a change WITHOUT a snapshot due to ring
+                // overflow, remove any older snapshot so we fall back to ordered
+                // direct-queue readback instead of rolling back to stale data!).
                 for r in plan.ranges.iter().filter(|r| r.compared && !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
-                        if let Some(&d) = differs.get((r.at + p) as usize)
-                            && (d & 3) == 3
-                        {
-                            let piece_num = r.span.first + p;
-                            let piece_lo = r.shadow.card_hashed(piece_num).0;
-                            snap_map.insert((copy, piece_num), (d >> 2, piece_lo));
+                        let piece_num = r.span.first + p;
+                        if let Some(&d) = differs.get((r.at + p) as usize) {
+                            if (d & 3) == 3 {
+                                let piece_lo = r.shadow.card_hashed(piece_num).0;
+                                snap_map.insert((copy, piece_num), (d >> 2, piece_lo));
+                            } else if (d & 3) == 1 {
+                                snap_map.remove(&(copy, piece_num));
+                            }
                         }
                     }
                 }

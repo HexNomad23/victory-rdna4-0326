@@ -736,10 +736,22 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
-fn neutral() -> Option<&'static ID3D12Resource> {
-    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
+/// Lightweight 1x1 opaque mid-gray (`0x80, 0x80, 0x80, 0xFF`) placeholder
+/// textures for 1D, 2D/2DArray, 3D, and Cube/CubeArray SRVs while waiting for
+/// async uploads (created once in a single CopyQueue submission).
+struct NeutralTextures {
+    tex1d: ID3D12Resource,
+    tex2d: ID3D12Resource,
+    tex3d: ID3D12Resource,
+    cube: ID3D12Resource,
+}
+// SAFETY: immutable DEFAULT-heap D3D12 resources after initial copy fence.
+unsafe impl Send for NeutralTextures {}
+unsafe impl Sync for NeutralTextures {}
+
+fn neutral_set() -> Option<&'static NeutralTextures> {
+    static TEXTURES: std::sync::OnceLock<Option<NeutralTextures>> = std::sync::OnceLock::new();
+    TEXTURES
         .get_or_init(|| {
             let host = host()?;
             let device = &host.device;
@@ -747,39 +759,45 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
-                let mut made: Option<ID3D12Resource> = None;
-                device
-                    .CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                        D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                            Width: 1,
-                            Height: 1,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            ..Default::default()
-                        },
-                        D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut made,
-                    )
-                    .ok()?;
-                let made = made?;
+                // Opaque mid-gray `(0.502, 0.502, 0.502, 1.0)`: alpha=1.0 avoids
+                // 0.5 alpha-test dithering/popping on foliage and decals.
+                let px: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
+                for off in (0..256).step_by(4) {
+                    std::ptr::copy_nonoverlapping(px.as_ptr(), data.add(off), 4);
+                }
+                let make_tex = |dim: D3D12_RESOURCE_DIMENSION, height: u32, depth: u16| -> Option<ID3D12Resource> {
+                    let mut made: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: dim,
+                                Width: 1,
+                                Height: height,
+                                DepthOrArraySize: depth,
+                                MipLevels: 1,
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                ..Default::default()
+                            },
+                            D3D12_RESOURCE_STATE_COMMON,
+                            None,
+                            &mut made,
+                        )
+                        .ok()?;
+                    made
+                };
+                let tex1d = make_tex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1, 1)?;
+                let tex2d = make_tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1)?;
+                let tex3d = make_tex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1, 1)?;
+                let cube = make_tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 6)?;
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
                     .ok()?;
                 let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&made),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -795,17 +813,54 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                 };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                let copy_sub = |dst: &ID3D12Resource, sub: u32| {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(dst),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                };
+                copy_sub(&tex1d, 0);
+                copy_sub(&tex2d, 0);
+                copy_sub(&tex3d, 0);
+                for face in 0..6u32 {
+                    copy_sub(&cube, face);
+                }
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
                 queue.Signal(&fence, 1).ok()?;
                 // (Without an event: this waits.)
                 fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
-                Some(made)
+                Some(NeutralTextures { tex1d, tex2d, tex3d, cube })
             }
         })
         .as_ref()
+}
+
+fn is_integer_format(fmt: u32) -> bool {
+    matches!(
+        fmt,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52 | 57 | 59 | 62 | 64 | 120
+    )
+}
+
+fn view_dxgi_format(view: &View) -> u32 {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            if desc[0] != 0 { desc[0] } else { resource[8] }
+        }
+        View::Shader(r, Some(desc)) => {
+            if desc[0] != 0 {
+                desc[0]
+            } else {
+                crate::resource::view_format(*r as crate::object::This).unwrap_or(0)
+            }
+        }
+        View::Shader(r, None) => crate::resource::view_format(*r as crate::object::This).unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Resolves the `D3D12_SRV_DIMENSION_*` of a texture SRV, falling back to the
@@ -845,37 +900,101 @@ fn resolved_dimension(view: &View) -> u32 {
     }
 }
 
-/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
-/// view is a 2D texture's or an array's; else a null one of its kind.
+/// Makes the descriptor of a neutral placeholder texture for `view` at `at`
+/// (supporting 1D, 1DArray, 2D, 2DArray, 3D, Cube, CubeArray; integer SRVs and
+/// MSAA fall back to a matching-dimension null descriptor to avoid UNORM/UINT UB).
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    const TEXTURE2D: u32 = 4;
-    const TEXTURE2D_ARRAY: u32 = 5;
+    if is_integer_format(view_dxgi_format(view)) {
+        null_for(view, at);
+        return None;
+    }
+    let (Some(set), Some(host)) = (neutral_set(), host()) else {
+        null_for(view, at);
+        return None;
+    };
     let dimension = resolved_dimension(view);
-    let desc = match dimension {
-        TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+    let (texture, desc): (&ID3D12Resource, D3D12_SHADER_RESOURCE_VIEW_DESC) = match dimension {
+        2 => (
+            &set.tex1d,
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() },
+                },
             },
-        },
-        TEXTURE2D_ARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+        ),
+        3 => (
+            &set.tex1d,
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+                },
             },
-        },
+        ),
+        4 => (
+            &set.tex2d,
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            },
+        ),
+        5 => (
+            &set.tex2d,
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+                },
+            },
+        ),
+        8 => (
+            &set.tex3d,
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            },
+        ),
+        9 => (
+            &set.cube,
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() },
+                },
+            },
+        ),
+        10 => (
+            &set.cube,
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MipLevels: 1, NumCubes: 1, ..Default::default() },
+                },
+            },
+        ),
         _ => {
             null_for(view, at);
             return None;
         }
-    };
-    let (Some(texture), Some(host)) = (neutral(), host()) else {
-        null_for(view, at);
-        return None;
     };
     // SAFETY: a slot of our heap, a live texture.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
@@ -888,10 +1007,11 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 static AHEAD_FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
 /// Makes the slots whose new texture's upload has run
-/// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
-/// something else: the next texture pass does.
+/// ([`HostHeap::texture_slots_flip`]) across every shader-visible view heap.
 pub(crate) fn flip_now() {
-    let _ = super::with_view_heap(HostHeap::texture_slots_flip);
+    super::for_each_view_heap(|h| {
+        h.texture_slots_flip();
+    });
 }
 
 /// Since the start: slots made from their new view after its upload had run,
@@ -1382,7 +1502,7 @@ const TABLED_GRACE: u64 = 2;
 
 /// Frames for which a record copied into a slot a draw read through a
 /// table is left to such a draw ([`HostHeap::copied_tabled`]).
-const COPIED_FRAMES: u32 = 32;
+const COPIED_FRAMES: u32 = 6;
 
 /// Frames a record copied into any other slot waits for one, before it is
 /// taken for one shaders pick by index ([`HostHeap::copied_wait`]).
@@ -3285,11 +3405,12 @@ impl HostHeap {
             if shown == f.key {
                 continue;
             }
-            // Written again since, or made null: that write is in the queue.
-            // (A slot shown late is null until now.)
+            // Written again since: that write is in the queue. Do NOT discard
+            // a `sharper` flip (`f.late.is_none()`) just because `shown == 0`
+            // (a concurrent `unmake_stale`/`mirror` can clear `made[index]`,
+            // which previously stranded slots on neutral/null permanently).
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
-            let there = shown != 0 || f.late.is_some();
-            let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
+            let (true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
@@ -5040,15 +5161,7 @@ impl HostHeap {
                 is_texture_view(v)
                     && !matches!(v, View::Placed(false, _, d) if (u64::from(d[10]) | u64::from(d[11]) << 32) == 0)
             };
-            // A placed texture whose host copy is ALREADY uploaded in VRAM does
-            // not need to be wiped to null and re-queued: mirror it directly
-            // (guarded by `show_new_later` if its pool block is brand new).
-            let already_ready = !for_draw
-                && waiting.is_none()
-                && matches!(&view, View::Placed(false, r, _) if r[0] != 1)
-                && live_tex(&view)
-                && view_upload_ready(&view);
-            let later = !for_draw && !already_ready && (view.is_buffer() || waiting.is_some());
+            let later = !for_draw && (view.is_buffer() || waiting.is_some());
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -5129,11 +5242,7 @@ impl HostHeap {
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
-                if !self.sampler && live_tex(&view) {
-                    neutral_for(&view, self.at(index)).map(Some)
-                } else {
-                    None
-                }
+                None
             } else {
                 let twin = self.twin(index);
                 let twin_private = twin.is_some_and(|t| t.ptr != self.cpu(self.raw + index).ptr);
@@ -6249,6 +6358,37 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                // Populate the title's typed format when the title passed
+                // `pDesc == NULL` or `Format == DXGI_FORMAT_UNKNOWN` on a host-
+                // typeless depth/sRGB+UAV texture (prevents `fits()` from
+                // rejecting it to NULL BLACK).
+                if let Some(d) = desc.as_mut() {
+                    if d.Format.0 == 0
+                        && let Some(fmt) = crate::resource::view_format(resource)
+                    {
+                        d.Format = DXGI_FORMAT(crate::resource::target_format(crate::resource::pc_format(fmt)) as i32);
+                    }
+                } else if let Some(fmt) = crate::resource::view_format(resource) {
+                    let dim = crate::resource::srv_dimension(resource);
+                    let mut w = [0u32; 10];
+                    w[0] = crate::resource::target_format(crate::resource::pc_format(fmt));
+                    w[1] = if dim != 0 { dim } else { 4 };
+                    w[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    match w[1] {
+                        2 | 4 | 8 | 9 => w[5] = u32::MAX, // MipLevels = all
+                        3 | 5 => {
+                            w[5] = u32::MAX;
+                            w[7] = u32::MAX;
+                        }
+                        7 => w[5] = u32::MAX,
+                        10 => {
+                            w[5] = u32::MAX;
+                            w[7] = u32::MAX;
+                        }
+                        _ => {}
+                    }
+                    desc = Some(srv_desc(&w));
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
@@ -6350,6 +6490,26 @@ fn make_twinned(
                 }
                 None => texture,
             };
+            if let Some(d) = desc.as_mut() {
+                if d.Format.0 == 0
+                    && let Some(fmt) = crate::resource::view_format(resource)
+                {
+                    d.Format = DXGI_FORMAT(crate::resource::target_format(crate::resource::pc_format(fmt)) as i32);
+                }
+            } else if let Some(fmt) = crate::resource::view_format(resource) {
+                let dim = crate::resource::srv_dimension(resource);
+                let uav_dim = match dim {
+                    2 | 3 | 4 | 5 | 8 => dim,
+                    _ => 4,
+                };
+                let mut w = [0u32; 10];
+                w[0] = crate::resource::target_format(crate::resource::pc_format(fmt));
+                w[1] = uav_dim;
+                if matches!(uav_dim, 3 | 5 | 8) {
+                    w[4] = u32::MAX;
+                }
+                desc = Some(uav_desc(&w));
+            }
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
@@ -6366,11 +6526,16 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            if desc.MipLODBias.is_finite() {
+                desc.MipLODBias = desc.MipLODBias.clamp(-16.0, 15.99);
+            } else {
+                desc.MipLODBias = 0.0;
+            }
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -6430,19 +6595,29 @@ fn make_twinned(
 /// The view `desc` of a host copy whose levels below `levels` the store
 /// filled (`crate::texstore`): from level 0, if it showed from one of them.
 fn show_prefilled(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, levels: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
-        return;
+    let apply = |most: &mut u32, mips: &mut u32, lod: &mut f32| {
+        if *most == 0 || *most > levels {
+            return;
+        }
+        if *mips != u32::MAX {
+            *mips += *most;
+        }
+        *most = 0;
+        *lod = 0.0;
+    };
+    match desc.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2D };
+            apply(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+            apply(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        _ => {}
     }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    if t.MostDetailedMip == 0 || t.MostDetailedMip > levels {
-        return;
-    }
-    if t.MipLevels != u32::MAX {
-        t.MipLevels += t.MostDetailedMip;
-    }
-    t.MostDetailedMip = 0;
-    t.ResourceMinLODClamp = 0.0;
 }
 
 /// The view `desc` of a texture, of a host copy of its levels from `base`
@@ -6529,36 +6704,46 @@ fn kin(old: &View, new: &View) -> Kin {
     if da == 0 || db == 0 || da != db {
         return Kin::None;
     }
-    if let (View::Placed(false, a, from), View::Placed(false, b, to)) = (old, new) {
-        if a[0] == 1 || b[0] == 1 {
-            return Kin::None;
-        }
-        // (Width, 64 bits, height, depth and levels, format: words 4 to 8.)
-        if a[0] == b[0] && a[2..13] == b[2..13] {
-            return Kin::Moved;
-        }
-        let (wide, high) = ([a[4], b[4]].map(u64::from), [a[6], b[6]].map(u64::from));
-        return if from[0] == to[0] && a[0] == b[0] && wide[0] * high[1] == wide[1] * high[0] {
-            Kin::Sized
-        } else {
-            Kin::Other
-        };
+    // Never keep an integer view for a float/UNORM view (or vice versa): D3D12 UB!
+    if is_integer_format(view_dxgi_format(old)) != is_integer_format(view_dxgi_format(new)) {
+        return Kin::None;
     }
-    Kin::Other
+    match (old, new) {
+        (View::Placed(false, a, from), View::Placed(false, b, to)) => {
+            if a[0] == 1 || b[0] == 1 {
+                return Kin::None;
+            }
+            // (Width, 64 bits, height, depth and levels, format: words 4 to 8.)
+            if a[0] == b[0] && a[2..13] == b[2..13] {
+                return Kin::Moved;
+            }
+            let (wide, high) = ([a[4], b[4]].map(u64::from), [a[6], b[6]].map(u64::from));
+            if from[0] == to[0] && a[0] == b[0] && wide[0] * high[1] == wide[1] * high[0] {
+                Kin::Sized
+            } else {
+                Kin::Other
+            }
+        }
+        // Never keep an object render target / G-buffer across a switch to/from
+        // a placed world material texture.
+        (View::Shader(..), View::Shader(..)) => Kin::Other,
+        _ => Kin::None,
+    }
 }
 
 /// Whether a slot that is written with a view of another texture goes on
 /// showing the one it shows until the new one is made and its upload has run
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
-/// texture; 1: one of the same kind in another place or size; 2: any of the
-/// same dimension (default: eliminates `Kin::Other` black->grey flashes).
+/// texture; 1: one of the same kind in another place or size (default: avoids
+/// flashing unrelated materials across `Kin::Other` slot reuse); 2: any of the
+/// same dimension and format class.
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
-        return if on { 2 } else { 0 };
+        return if on { 1 } else { 0 };
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+    *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
 /// Slots that showed a texture and were written with a view of another,
@@ -6905,11 +7090,12 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_buffer_view(at);
         }
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
-        // Textures: a null view of the title's dimension (1D, arrays, 3D,
-        // cubes), not always 2D.
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
-        View::Placed(false, _, desc) => {
-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+        // Textures: a null view of the resolved dimension (1D, arrays, 3D,
+        // cubes), not always 2D even when `desc == None` or `desc[1] == 0`.
+        View::Shader(..) | View::Placed(false, ..) => {
+            let mut w = [0u32; 10];
+            w[1] = resolved_dimension(view);
+            return null_like(&w, at);
         }
         View::Constant(..) => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
@@ -7126,19 +7312,7 @@ fn null_template_for(view: &View) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         }
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => 1,
         View::Placed(false, resource, _) if resource[0] == 1 => 1,
-        View::Shader(_, Some(desc)) => match desc[1] {
-            2 => 2,
-            3 => 3,
-            4 => 0,
-            5 => 4,
-            6 => 5,
-            7 => 6,
-            8 => 7,
-            9 => 8,
-            10 => 9,
-            _ => 0,
-        },
-        View::Placed(false, _, desc) => match desc[1] {
+        View::Shader(..) | View::Placed(false, ..) => match resolved_dimension(view) {
             2 => 2,
             3 => 3,
             4 => 0,
@@ -7354,7 +7528,8 @@ mod tests {
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
     }
 
-    /// 2D textures and arrays have a neutral stand-in, others a null view.
+    /// 1D/2D/3D/Cube textures and arrays have a neutral stand-in; MSAA and
+    /// integer SRVs fall back to a matching-dimension null view.
     #[test]
     fn a_texture_not_there_yet_has_a_neutral_stand_in() {
         let Some(host) = host() else { return };
@@ -7370,10 +7545,15 @@ mod tests {
                 .unwrap();
             let at = heap.GetCPUDescriptorHandleForHeapStart();
             let view = |dimension| View::Shader(0, Some([98, dimension, 5768, 0, 0, 1, 0, 1, 0, 0]));
+            let int_view = View::Shader(0, Some([42, 4, 5768, 0, 0, 1, 0, 1, 0, 0])); // R32_UINT
+            assert!(neutral_for(&view(2), at).is_some());
             assert!(neutral_for(&view(4), at).is_some());
             assert!(neutral_for(&view(5), at).is_some());
-            assert!(neutral_for(&view(9), at).is_none());
-            assert!(neutral_for(&view(8), at).is_none());
+            assert!(neutral_for(&view(8), at).is_some());
+            assert!(neutral_for(&view(9), at).is_some());
+            assert!(neutral_for(&view(10), at).is_some());
+            assert!(neutral_for(&view(6), at).is_none()); // TEXTURE2DMS
+            assert!(neutral_for(&int_view, at).is_none()); // UINT SRV
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }

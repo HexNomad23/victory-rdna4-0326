@@ -1260,6 +1260,7 @@ extern "system" fn copy_texture_region(
             };
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = 0;
+            from.footprint.format = crate::resource::pc_format(from.footprint.format);
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
@@ -1404,6 +1405,9 @@ fn read_back(
     if (x, y, z) != (0, 0, 0) {
         return Err("a destination corner other than the footprint's");
     }
+    if crate::resource::stands_in(src.resource) {
+        return Err("read back of a stand-in target format");
+    }
     let host = crate::host::host().ok_or("no host")?;
     let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
     // The title's buffer holds every row at its own pitch.
@@ -1495,7 +1499,11 @@ extern "system" fn resolve(
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
+            let format = if crate::resource::stands_in(dst) {
+                a.Format
+            } else {
+                DXGI_FORMAT(crate::resource::pc_format(format) as i32)
+            };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);

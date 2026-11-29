@@ -16,6 +16,11 @@ use victory_hle::known_pipelines as known;
 /// 252 MB known-pipelines/shaders file parse & D3D12 device setup across a
 /// 200-pipeline batch while keeping per-worker compiler memory well bounded.
 const AT_ONCE: usize = 200;
+/// Maximum concurrent warm worker processes: AMD Adrenalin triggers
+/// `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`) at >= 12 simultaneous D3D12
+/// devices, so cap at 8 to leave headroom for DWM/overlays and guarantee 100%
+/// device initialization.
+const MAX_WARM_JOBS: usize = 8;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
@@ -95,7 +100,7 @@ pub fn run(
     let early: HashSet<&str> = early.lines().collect();
     let all = select_pipelines(&keys, &stage_bits, stage_mask, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or(cores * 2 / 3).clamp(1, MAX_WARM_JOBS);
     let scope = match (&stages_arg, used) {
         (Some(s), true) => format!(" [used + stages={s}]"),
         (Some(s), false) => format!(" [stages={s}]"),
@@ -110,6 +115,7 @@ pub fn run(
         all.len()
     );
     let _ = std::io::stdout().flush();
+    let has_host = known::has_host();
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize, Instant::now()));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -118,7 +124,7 @@ pub fn run(
     run_batches(
         &all,
         jobs,
-        start_worker,
+        |these| start_worker(these, has_host),
         |n, ms, there| {
             if ms >= SLOW_MS {
                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
@@ -141,7 +147,11 @@ pub fn run(
                 let _ = std::io::stdout().flush();
             }
             drop(state);
-            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            // Only mark genuinely created pipelines as done when a host GPU is
+            // present: never poison `warm-done.txt` on failed PSOs.
+            if there || !has_host {
+                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            }
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
@@ -216,15 +226,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn start_worker(these: &[usize]) -> Result<Child> {
+fn start_worker(these: &[usize], require_host: bool) -> Result<Child> {
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
-    Command::new(&exe)
-        .args(["warm", "--these", &list.join(",")])
+    let mut cmd = Command::new(&exe);
+    cmd.args(["warm", "--these", &list.join(",")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    if require_host {
+        cmd.env("VICTORY_WARM_REQUIRE_HOST", "1");
+    } else {
+        cmd.env_remove("VICTORY_WARM_REQUIRE_HOST");
+    }
+    cmd.spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
 }
 
@@ -239,6 +254,7 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let mut made = 0;
+    let mut no_host = false;
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
@@ -252,6 +268,10 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
         });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             *lock(&heard) = Instant::now();
+            if line == "no-host" {
+                no_host = true;
+                continue;
+            }
             let mut words = line.split(' ');
             if words.next() == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
@@ -264,6 +284,9 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
         over.store(true, Ordering::Relaxed);
     });
     let status = lock(&process).wait();
+    if no_host && made == 0 {
+        anyhow::bail!("warm worker could not create a host D3D12 device (reduce --jobs)");
+    }
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
         return Ok(None);
@@ -282,7 +305,8 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let require_host = std::env::var_os("VICTORY_WARM_REQUIRE_HOST").is_some_and(|v| v == "1");
+    let ok = known::make(dir, &these, require_host, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -292,6 +316,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
+    if !ok {
+        let _ = writeln!(out, "no-host");
+        let _ = out.flush();
+        std::process::exit(2);
+    }
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
