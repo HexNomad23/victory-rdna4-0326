@@ -248,6 +248,48 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Bitmask of shader stages (`1 << stage_id` in [`STAGES`] order) present in
+/// each pipeline known in `dir` (aligned with [`keys`]).
+pub fn stages(dir: &Path) -> Vec<u8> {
+    let mut all = Vec::new();
+    walk_pipelines(dir, |_, e| {
+        let count = e.get(16).copied().unwrap_or(0) as usize;
+        let mut mask = 0u8;
+        for i in 0..count {
+            if let Some(&stage) = e.get(17 + i * 33)
+                && usize::from(stage) < STAGES.len()
+            {
+                mask |= 1u8 << stage;
+            }
+        }
+        all.push(mask);
+    });
+    all
+}
+
+/// Parses a comma-separated list of stage names (e.g. `"compute,mesh"` or `"all"`)
+/// into a bitmask matching [`stages`].
+pub fn stage_mask(spec: &str) -> Result<u8, String> {
+    let mut mask = 0u8;
+    for raw in spec.split(',') {
+        let name = raw.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        if name == "all" {
+            return Ok(u8::MAX);
+        }
+        let Some(idx) = STAGES.iter().position(|&s| s == name) else {
+            return Err(format!("unknown shader stage '{name}' (expected one of: {}, all)", STAGES.join(", ")));
+        };
+        mask |= 1u8 << idx;
+    }
+    if mask == 0 {
+        return Err("empty --stages list".to_owned());
+    }
+    Ok(mask)
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {

@@ -800,9 +800,12 @@ fn started() -> bool {
             return false;
         }
         let worker = || {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+            // `victory-submit` is the single serial GPU command-processor lane:
+            // keep it at HIGHEST (+2) so parallel workers and title threads never
+            // preempt a frame's submission preparation.
             // SAFETY: this thread's own priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
             crate::cores::keep_on_fast_cores("victory-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));

@@ -71,6 +71,10 @@ pub(crate) struct Staging {
     /// only when `!uploaded || dirty`.
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// True when cut from a recycled staging pool slice (`again = true`):
+    /// cleared once `detile()` writes every subresource, or zeroed lazily on
+    /// the refresh worker thread if `refresh_timed()` did not detile.
+    needs_zero: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -438,7 +442,14 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
         if read.len() < size {
             read.resize(size, 0);
         }
-        f(&mut read[..size])
+        let out = f(&mut read[..size]);
+        // Reclaim large one-off detiling buffers so worker TLS never pins
+        // hundreds of MiB of permanent MEM_PRIVATE across 12-20 threads.
+        if read.capacity() > (2 << 20) {
+            read.clear();
+            read.shrink_to_fit();
+        }
+        out
     })
 }
 
@@ -848,6 +859,17 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
+    // When `ahead` already owns an in-flight copy-queue upload of `copy`
+    // covering `first`, never block `victory-list` on `ahead::listed()` for
+    // regular draws (`!BAKING && show_after()`): `mirror_after()` already keeps
+    // the slot safe until `AHEAD_FLIPS` flips it immediately on copy completion.
+    if !BAKING.get()
+        && crate::descriptor::host::show_after()
+        && first >= copy.base
+        && ahead::is_pending(&copy)
+    {
+        return;
+    }
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
         return;
@@ -916,6 +938,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         copy,
         resource: resource as usize,
         on_demand,
+        prefill_piece: Arc::new(Mutex::new(None)),
     });
 }
 
@@ -941,6 +964,7 @@ pub(crate) struct PreludeUpload {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     resource: usize,
     on_demand: Option<crate::resource::OnDemand>,
+    prefill_piece: Arc<Mutex<Option<crate::pool::StagingPiece>>>,
 }
 
 impl PreludeUpload {
@@ -995,10 +1019,11 @@ impl PreludeUpload {
     pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList) {
         let texture = &self.copy.texture;
         // A host copy made whole from the store (`crate::texstore`): its larger
-        // levels, once, before the ones from title memory.
+        // levels, once, before the ones from title memory (fallback path when
+        // not already uploaded asynchronously by `texture::ahead`).
         let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((levels, bytes)) = prefill
-            && prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes)
+        if let Some((levels, loc)) = prefill
+            && prefill_levels(host_list, cmd_list, &self.copy, levels, loc, &self.prefill_piece)
         {
             crate::texlate::whole(self.resource);
         }
@@ -1030,41 +1055,67 @@ impl PreludeUpload {
     }
 }
 
+/// Computes D3D12 copyable footprints and total upload byte size for levels
+/// `0..levels` of a single-slice host texture (`texstore` prefill).
+pub(crate) fn prefill_footprints(
+    device: &ID3D12Device,
+    texture: &ID3D12Resource,
+    levels: u32,
+) -> Option<(Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, u64)> {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if levels == 0 || levels > u32::from(d.MipLevels) || d.DepthOrArraySize != 1 {
+        return None;
+    }
+    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels as usize];
+    let mut total = 0;
+    // SAFETY: outputs for `levels` subresources.
+    unsafe {
+        device.GetCopyableFootprints(&d, 0, levels, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut total));
+    }
+    Some((footprints, total))
+}
+
 /// Records copies of levels `0..levels` of `copy` (in the copy destination
-/// state) from `bytes`, laid out as the host lays out those subresources;
-/// its views show them from then on.
+/// state) from `loc`, laid out as the host lays out those subresources,
+/// allocating staging out of `pool::STAGING` to avoid per-texture upload heaps.
 fn prefill_levels(
     host_list: &HostList,
     cmd_list: &ID3D12GraphicsCommandList,
     copy: &crate::resource::HostTexture,
     levels: u32,
-    bytes: &[u8],
+    loc: crate::texstore::BlobRef,
+    keep_piece: &Mutex<Option<crate::pool::StagingPiece>>,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(host) = host() else {
         return false;
     };
     let texture = &copy.texture;
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
-    if levels == 0 || levels > u32::from(d.MipLevels) || d.DepthOrArraySize != 1 {
+    let Some((footprints, total)) = prefill_footprints(&host.device, texture, levels) else {
         return false;
-    }
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels as usize];
-    let mut total = 0;
-    // SAFETY: outputs for `levels` subresources.
-    unsafe {
-        host.device.GetCopyableFootprints(&d, 0, levels, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut total));
-    }
+    };
+    let Some(bytes) = crate::texstore::load(loc) else {
+        return false;
+    };
     if total as usize > bytes.len() {
         return false;
     }
-    let Some((buffer, data)) = host.upload_buffer(total) else {
-        return false;
+    let (piece, buffer, base, data) = match crate::pool::staging_for(host, total, false) {
+        Some((p, b, off, ptr, _)) => (Some(p), b, off, ptr),
+        None => {
+            let Some((b, ptr)) = host.upload_buffer(total) else {
+                return false;
+            };
+            (None, b, 0, ptr)
+        }
     };
     // SAFETY: the mapping holds `total` bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
     host_list.keep(&buffer);
+    if let Some(piece) = piece {
+        *keep_piece.lock().unwrap_or_else(|e| e.into_inner()) = Some(piece);
+    }
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1076,7 +1127,12 @@ fn prefill_levels(
             // SAFETY: as above.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: base + footprint.Offset,
+                    ..*footprint
+                },
+            },
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
@@ -1338,6 +1394,12 @@ impl Staging {
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
         let read = self.refresh_timed();
+        if self.needs_zero.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: recycled staging slice not overwritten by `detile()`
+            // (e.g. unmapped or all-zero texture); zeroed here on the refresh
+            // worker thread instead of blocking `victory-list`.
+            unsafe { std::ptr::write_bytes(self.data, 0, self.bytes as usize) };
+        }
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         read
     }
@@ -1650,6 +1712,7 @@ impl Staging {
                 return;
             }
         }
+        self.needs_zero.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2011,8 +2074,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
-        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+    let ephemeral = once() && !on_demand && PICKING.get().is_some();
+    let (piece, buffer, base, data, again) = match crate::pool::staging_for(host, total, !ephemeral) {
+        Some((piece, buffer, base, data, again)) => (Some(piece), buffer, base, data, again),
         None => {
             // (`VICTORY_RESIDENCY=1`: no buffer of its own for a texture
             // picked by index while commit is short; it stays due.)
@@ -2030,7 +2094,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                     d.Width, d.Height, d.DepthOrArraySize, d.Format.0
                 )
             });
-            (None, buffer, 0, data)
+            (None, buffer, 0, data, false)
         }
     };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
@@ -2057,6 +2121,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        needs_zero: std::sync::atomic::AtomicBool::new(again),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,

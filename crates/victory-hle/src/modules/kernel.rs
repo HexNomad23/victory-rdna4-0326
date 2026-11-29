@@ -425,11 +425,41 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// Balanced 8-core PC priority mapping (`VICTORY_TITLE_PRIORITIES=2`):
+/// - Lifts GTA 6's `IDLE`/`LOWEST` streaming pager threads (`rage::pgStreamer`)
+///   all the way to `NORMAL` (0) so driving bursts never starve texture/map
+///   streaming for 1-4.8 s behind active render/DStorage/THIN workers.
+/// - Caps `HIGHEST` (+2) to `ABOVE_NORMAL` (+1) so GTA 6's main game/render
+///   threads stay at full parity with `victory-list` (`THIN`) without ever
+///   preempting `victory-submit` (`HIGHEST` +2) or starving behind background
+///   workers, while keeping `TIME_CRITICAL` (+15) audio/clock threads intact.
+fn title_priority_balanced(asked: i32) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const NORMAL: i32 = 0;
+    const ABOVE_NORMAL: i32 = 1;
+    const HIGHEST: i32 = 2;
+    match asked {
+        IDLE..=LOWEST => NORMAL,
+        HIGHEST => ABOVE_NORMAL,
+        other => other,
+    }
+}
+
+/// [`title_priority`] (`VICTORY_TITLE_PRIORITIES`: `0` raw, `1`/unset lifts
+/// idle/lowest to below-normal, `2` balanced 8-core scheduling).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_TITLE_PRIORITIES").as_deref() {
+        Ok("0") => 0,
+        Ok("2") => 2,
+        _ => 1,
+    });
+    let priority = match mode {
+        0 => priority,
+        2 => title_priority_balanced(priority),
+        _ => title_priority(priority),
+    };
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }

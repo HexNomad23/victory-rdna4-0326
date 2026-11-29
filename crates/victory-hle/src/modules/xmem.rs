@@ -140,6 +140,11 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    let already_committed = if !base.is_null() && kind & MEM_COMMIT != 0 {
+        committed_bytes_in(base as usize, size)
+    } else {
+        0
+    };
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -181,7 +186,10 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     if !at.is_null() && kind & MEM_COMMIT != 0 {
-        TITLE_VIRTUAL_COMMIT.fetch_add(size, Ordering::Relaxed);
+        let newly = size.saturating_sub(already_committed);
+        if newly > 0 {
+            TITLE_VIRTUAL_COMMIT.fetch_add(newly, Ordering::Relaxed);
+        }
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
@@ -406,13 +414,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         let watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize));
         if attributes & ALLOC_32BIT != 0 || watched {
-            let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-            if windows_sys::Win32::System::Memory::VirtualQuery(address, &mut mbi, size_of_val(&mbi)) != 0
-                && mbi.State == MEM_COMMIT
-            {
-                sub_sat(&TITLE_VIRTUAL_COMMIT, mbi.RegionSize);
-            }
-            VirtualFree(address, 0, MEM_RELEASE);
+            title_virtual_free(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
@@ -460,16 +462,15 @@ impl Section {
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
         if !*ON || index + n > self.pages {
             return None;
         }
-        let base = *self.window.get_or_init(|| {
-            // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
-        });
+        // Share ONE single host-side view of this physical section with
+        // `victory_gpu::inplace::Views::whole` so a 6.2 GiB physical pool is
+        // never mapped twice in VA space or duplicated in the Working Set.
+        let base = *self.window.get_or_init(|| victory_gpu::title_memory_section_window(self.handle as usize));
         if base == 0 {
             return None;
         }
@@ -487,8 +488,15 @@ impl Section {
             if !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
+            let mut newly = 0usize;
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                let bit = 1u64 << (p % 64);
+                if self.committed[p / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                    newly += 1;
+                }
+            }
+            if newly > 0 {
+                TITLE_PHYSICAL_COMMIT.fetch_add(newly * PAGE, Ordering::Relaxed);
             }
             page += run;
         }
@@ -536,7 +544,6 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         let committed_pages: usize = self
             .committed
             .iter()
@@ -545,16 +552,8 @@ impl Drop for Section {
         if committed_pages > 0 {
             sub_sat(&TITLE_PHYSICAL_COMMIT, committed_pages * PAGE);
         }
-        if let Some(&base) = self.window.get()
-            && base != 0
-        {
-            // SAFETY: our view; whoever writes through it holds the section.
-            unsafe {
-                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: base as *mut c_void,
-                })
-            };
-        }
+        // `title_memory_section_gone` unmaps the single shared host view (if
+        // mapped by either `Section::window` or `inplace::beside_span`).
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
@@ -732,19 +731,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
+    // On Windows keep physical-page sections `SEC_RESERVE` so unmapped pages
+    // never consume OS commit headroom and `arrange()` sees fresh slices for
+    // renderer port #1 (`0x34310000`); Wine requires `SEC_COMMIT`.
+    let section_committed = on_wine();
     // SAFETY: plain section creation.
     let handle = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            PAGE_READWRITE | if section_committed { SEC_COMMIT } else { SEC_RESERVE },
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
@@ -759,17 +755,18 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     tracing::debug!(
         n,
+        section_committed,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    victory_gpu::title_memory_section(handle as usize, size as u64, section_committed);
     let section = Arc::new(Section {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        committed: (0..n.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect(),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -841,6 +838,16 @@ impl View {
         if !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
+        }
+        let mut newly = 0usize;
+        for p in slice.index..(slice.index + n).min(slice.section.pages) {
+            let bit = 1u64 << (p % 64);
+            if slice.section.committed[p / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                newly += 1;
+            }
+        }
+        if newly > 0 {
+            TITLE_PHYSICAL_COMMIT.fetch_add(newly * PAGE, Ordering::Relaxed);
         }
         Some(view)
     }
@@ -1157,7 +1164,10 @@ pub(crate) fn lift_thread() {
     // SAFETY: plain calls on this thread.
     unsafe {
         let thread = GetCurrentThread();
-        if matches!(GetThreadPriority(thread), -15..0) {
+        // Lift streaming threads at or below NORMAL (0) — including threads
+        // raised from IDLE/LOWEST to NORMAL by `VICTORY_TITLE_PRIORITIES=2` —
+        // so `rage::pgStreamer` is never starved behind +1 GPU/render workers.
+        if matches!(GetThreadPriority(thread), -15..=0) {
             SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
@@ -2340,35 +2350,119 @@ fn sub_sat(counter: &std::sync::atomic::AtomicUsize, amount: usize) {
     let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(amount)));
 }
 
-/// The title's budget and its tracked title-owned allocations (not raw Windows
-/// process commit, which includes 15+ GB of PC emulator/driver overhead and
-/// caused RAGE to think it was 2.4x over its 13.5 GiB Xbox Series X limit).
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
-    if out.is_null() {
+/// Counts how many bytes inside `[base, base + size)` are currently `MEM_COMMIT`.
+fn committed_bytes_in(base: usize, size: usize) -> usize {
+    if base == 0 || size == 0 {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let end = base.saturating_add(size);
+    let mut cur = base;
+    let mut committed = 0usize;
+    while cur < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid output struct for our own address space.
+        if unsafe { windows_sys::Win32::System::Memory::VirtualQuery(cur as *const c_void, &mut mbi, size_of_val(&mbi)) }
+            == 0
+            || mbi.RegionSize == 0
+        {
+            break;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        let seg_end = region_end.min(end);
+        if seg_end <= cur {
+            break;
+        }
+        if mbi.State == MEM_COMMIT {
+            committed = committed.saturating_add(seg_end - cur);
+        }
+        cur = seg_end;
+    }
+    committed
+}
+
+/// Walks all contiguous sub-regions of an allocation (for `MEM_RELEASE` with
+/// `size == 0`) or across `[base, base + size)` (for `MEM_DECOMMIT`), returning
+/// `(effective_span_bytes, committed_bytes)`.
+fn query_free_span(base: usize, size: usize, is_release: bool) -> (usize, usize) {
+    if base == 0 {
+        return (0, 0);
+    }
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid output struct for our own address space.
+    if unsafe { windows_sys::Win32::System::Memory::VirtualQuery(base as *const c_void, &mut mbi, size_of_val(&mbi)) } == 0
+        || mbi.RegionSize == 0
+    {
+        return (size, 0);
+    }
+    let alloc_base = mbi.AllocationBase as usize;
+    if is_release && size == 0 {
+        let mut cur = base;
+        let mut total = 0usize;
+        let mut committed = 0usize;
+        loop {
+            let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            let seg = region_end.saturating_sub(cur);
+            if seg == 0 {
+                break;
+            }
+            total = total.saturating_add(seg);
+            if mbi.State == MEM_COMMIT {
+                committed = committed.saturating_add(seg);
+            }
+            cur = region_end;
+            // SAFETY: query next contiguous sub-region of the same allocation.
+            if unsafe {
+                windows_sys::Win32::System::Memory::VirtualQuery(cur as *const c_void, &mut mbi, size_of_val(&mbi))
+            } == 0
+                || mbi.RegionSize == 0
+                || mbi.AllocationBase as usize != alloc_base
+            {
+                break;
+            }
+        }
+        (total, committed)
+    } else {
+        let span = if size == 0 { mbi.RegionSize } else { size };
+        (span, committed_bytes_in(base, span))
+    }
+}
+
+/// Returns `(title_limit, title_used, phys_used, gpu_optimal)` for Xbox Series X/S.
+fn title_memory_accounting() -> (usize, usize, usize, usize) {
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
     let phys_used = TITLE_PHYSICAL_COMMIT.load(Ordering::Relaxed);
     let virt_used = TITLE_VIRTUAL_COMMIT.load(Ordering::Relaxed);
     let heap_used = TITLE_HEAP_BYTES.load(Ordering::Relaxed);
     let tracked = phys_used.saturating_add(virt_used).saturating_add(heap_used);
-    // Keep within both Windows' process commit and a reasonable fraction of the
-    // Series X title budget if the title tracks allocations externally.
+    // Do NOT clamp `tracked` to Windows `PagefileUsage`: `PagefileUsage` only
+    // counts `MEM_PRIVATE` and excludes `MEM_MAPPED` physical-page sections
+    // (~6.2 GiB). Clamp only to `title_limit` once tracked > 0.
     let title_used = if tracked > 0 {
-        tracked.min(counters.PagefileUsage)
+        tracked
     } else {
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
         counters.PagefileUsage.min(title_limit)
     };
+    (title_limit, title_used, phys_used, gpu_optimal)
+}
+
+/// The title's budget and its tracked title-owned allocations (not raw Windows
+/// process commit, which includes PC emulator/driver overhead).
+pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+    if out.is_null() {
+        return 0;
+    }
+    let (title_limit, title_used, phys_used, gpu_optimal) = title_memory_accounting();
     let stats = WorkingSet {
         title_limit,
         title_used,
+        physical_pages: (phys_used / PAGE) as u32,
         gpu_optimal_limit: gpu_optimal,
         gpu_optimal_used: phys_used.min(gpu_optimal),
         ..Default::default()
@@ -2376,14 +2470,20 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
         tracing::info!(
             asked = asked + 1,
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
             phys_mb = phys_used >> 20,
-            virt_mb = virt_used >> 20,
-            heap_mb = heap_used >> 20,
+            virt_mb = TITLE_VIRTUAL_COMMIT.load(Ordering::Relaxed) >> 20,
+            heap_mb = TITLE_HEAP_BYTES.load(Ordering::Relaxed) >> 20,
             proc_commit_mb = counters.PagefileUsage >> 20,
             "the title asks how much memory it uses"
         );
@@ -2391,6 +2491,61 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1
+}
+
+/// Reports Xbox Series X's unified Title Partition memory limit (13.5 GiB) and
+/// tracked usage instead of the host PC's 32+ GiB RAM so RAGE and middleware
+/// size their streaming pools and evict unused assets just like on console.
+extern "system" fn title_global_memory_status_ex(
+    out: *mut windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX,
+) -> BOOL {
+    use windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx;
+    if out.is_null() {
+        return 0;
+    }
+    // SAFETY: let Windows validate `dwLength` and fill virtual address limits.
+    if unsafe { GlobalMemoryStatusEx(out) } == 0 {
+        return 0;
+    }
+    let (title_limit, title_used, _, _) = title_memory_accounting();
+    let limit = title_limit as u64;
+    let used = (title_used as u64).min(limit);
+    let avail = limit.saturating_sub(used);
+    let load = if limit > 0 {
+        ((u128::from(used) * 100) / u128::from(limit)).min(100) as u32
+    } else {
+        0
+    };
+    // SAFETY: `GlobalMemoryStatusEx` just validated `out`.
+    unsafe {
+        let s = &mut *out;
+        s.dwMemoryLoad = load;
+        s.ullTotalPhys = limit;
+        s.ullAvailPhys = avail;
+        s.ullTotalPageFile = limit;
+        s.ullAvailPageFile = avail;
+    }
+    1
+}
+
+/// Intercepts the title's `VirtualAlloc` calls so `TITLE_VIRTUAL_COMMIT` and
+/// GPU memory notifications stay accurate for allocations bypassing `XMemVirtualAlloc`.
+extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    let already_committed = if !address.is_null() && kind & MEM_COMMIT != 0 {
+        committed_bytes_in(address as usize, size)
+    } else {
+        0
+    };
+    // SAFETY: forwards the title's own `VirtualAlloc` call.
+    let at = unsafe { VirtualAlloc(address, size, kind, protect) };
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        let newly = size.saturating_sub(already_committed);
+        if newly > 0 {
+            TITLE_VIRTUAL_COMMIT.fetch_add(newly, Ordering::Relaxed);
+        }
+        victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    at
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
@@ -2423,23 +2578,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // `VirtualFree(addr, 0, MEM_RELEASE)` passes `size == 0` by Win32 contract;
     // query `RegionSize` before releasing so hole caches, title-memory stats,
     // and GPU invalidation see the full released span.
-    let mut effective_size = size;
-    let mut committed_freed = 0usize;
-    if base != 0 && (size == 0 || kind & (MEM_RELEASE | MEM_DECOMMIT) != 0) {
-        let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION =
-            unsafe { std::mem::zeroed() };
-        if unsafe {
-            windows_sys::Win32::System::Memory::VirtualQuery(address, &mut mbi, size_of_val(&mbi))
-        } != 0
-        {
-            if effective_size == 0 {
-                effective_size = mbi.RegionSize;
-            }
-            if mbi.State == MEM_COMMIT && kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 {
-                committed_freed = effective_size.min(mbi.RegionSize);
-            }
-        }
-    }
+    let (effective_size, committed_freed) = if base != 0 && (size == 0 || kind & (MEM_RELEASE | MEM_DECOMMIT) != 0) {
+        query_free_span(base, size, kind & MEM_RELEASE != 0)
+    } else {
+        (size, 0)
+    };
     if base != 0 && effective_size > 0 {
         if let Ok(mut physical) = PHYSICAL.try_lock() {
             invalidate_holes(&mut physical.holes, base, effective_size);
@@ -2462,9 +2605,20 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xmem",
-        dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        dlls: &[
+            "xmem.dll",
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-memory-*",
+            "api-ms-win-core-sysinfo-*",
+        ],
         exports: vec![
+            crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize },
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            crate::HleExport {
+                name: "GlobalMemoryStatusEx",
+                address: title_global_memory_status_ex as *const () as usize,
+            },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),

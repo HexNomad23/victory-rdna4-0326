@@ -24,16 +24,47 @@
 //! A texture shown wrong would be one of two such. Files are never trimmed.
 
 use std::collections::HashMap;
-use std::io::Write as _;
+#[cfg(not(windows))]
+use std::io::Read as _;
+use std::io::{Seek as _, SeekFrom, Write as _};
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 /// Least bytes of the smaller levels a key is made of.
 pub(crate) const MIN_PREFIX: u64 = 32 << 10;
+/// Maximum bytes per sequential zone pack file (`pack_XXXX.pak`: 256 MiB each)
+/// so texture capture writes sequentially without creating thousands of tiny NTFS files.
+const PACK_MAX_BYTES: u64 = 256 << 20;
 /// Bytes of levels kept in memory at most (the rest is read from the folder
-/// when asked).
-const KEPT: u64 = 4 << 30;
+/// when asked): configurable via `VICTORY_TEXTURE_STORE_RAM_MB` (default:
+/// 128 MiB on <= 32 GiB hosts so it never blows Windows commit; 4 GiB otherwise).
+fn kept_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_STORE_RAM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or_else(
+                || if crate::residency::limited_host_ram() { 128 << 20 } else { 4 << 30 },
+                |mb| mb << 20,
+            )
+    })
+}
+
+/// Maximum bytes written to disk per session (`VICTORY_TEXTURE_STORE_DISK_MB`,
+/// default 4096 MiB = 4 GiB) so the cache cannot grow unbounded on the SSD.
+fn disk_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_STORE_DISK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(4096 << 20, |mb| mb << 20)
+    })
+}
 
 /// A texture's shape: width, height, format, levels.
 pub(crate) type Shape = [u32; 4];
@@ -45,11 +76,21 @@ struct Key {
     digest: u128,
 }
 
-/// Levels `0..levels` of a texture as the host lays them out, by the
-/// digest of the whole texture they came from.
-#[derive(Clone, Copy)]
+/// Where a cached texture's larger mip levels live on disk:
+/// `pack == 0`: legacy standalone `{blob:032x}.lv` file;
+/// `pack >= 1`: slice `[offset, offset + len)` inside sequential `pack_{pack:04}.pak`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct BlobRef {
+    pub(crate) blob: u128,
+    pub(crate) pack: u32,
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+}
+
+/// Levels `0..levels` of a texture as the host lays them out, by location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
-    blob: u128,
+    loc: BlobRef,
     levels: u32,
 }
 
@@ -58,6 +99,9 @@ struct Store {
     index: Mutex<HashMap<Key, Entry>>,
     kept: Mutex<HashMap<u128, Arc<Vec<u8>>>>,
     kept_bytes: AtomicU64,
+    /// Open read-only handles to `pack_XXXX.pak` files for lock-free `seek_read`
+    /// across all `uploads ahead` worker threads (zero per-texture `CreateFile`).
+    readers: Mutex<HashMap<u32, Arc<std::fs::File>>>,
     jobs: Mutex<mpsc::Sender<Job>>,
     /// Contents given to it this run (digests of whole textures).
     seen: Mutex<std::collections::HashSet<u128>>,
@@ -67,11 +111,39 @@ struct Store {
 /// found, blobs read from the folder, bytes written.
 pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+fn pack_path(folder: &std::path::Path, pack: u32) -> PathBuf {
+    folder.join(format!("pack_{pack:04}.pak"))
+}
+
 fn line_of(key: &Key, entry: &Entry) -> String {
-    format!(
-        "{} {} {} {} {} {:032x} {:032x} {}",
-        key.shape[0], key.shape[1], key.shape[2], key.shape[3], key.level, key.digest, entry.blob, entry.levels
-    )
+    if entry.loc.pack > 0 {
+        format!(
+            "{} {} {} {} {} {:032x} {:032x} {} {} {} {}",
+            key.shape[0],
+            key.shape[1],
+            key.shape[2],
+            key.shape[3],
+            key.level,
+            key.digest,
+            entry.loc.blob,
+            entry.levels,
+            entry.loc.pack,
+            entry.loc.offset,
+            entry.loc.len
+        )
+    } else {
+        format!(
+            "{} {} {} {} {} {:032x} {:032x} {}",
+            key.shape[0],
+            key.shape[1],
+            key.shape[2],
+            key.shape[3],
+            key.level,
+            key.digest,
+            entry.loc.blob,
+            entry.levels
+        )
+    }
 }
 
 fn parse_line(line: &str) -> Option<(Key, Entry)> {
@@ -82,7 +154,33 @@ fn parse_line(line: &str) -> Option<(Key, Entry)> {
     let digest = u128::from_str_radix(n()?, 16).ok()?;
     let blob = u128::from_str_radix(n()?, 16).ok()?;
     let levels = n()?.parse().ok()?;
-    Some((Key { shape, level, digest }, Entry { blob, levels }))
+    let (pack, offset, len) = match (n(), n(), n()) {
+        (Some(pk), Some(off), Some(ln)) => (pk.parse().ok()?, off.parse().ok()?, ln.parse().ok()?),
+        (None, None, None) => (0, 0, 0),
+        _ => return None,
+    };
+    Some((Key { shape, level, digest }, Entry { loc: BlobRef { blob, pack, offset, len }, levels }))
+}
+
+fn open_writer_pack(folder: &std::path::Path) -> Option<(u32, u64, std::fs::File)> {
+    let mut max_pack = 1u32;
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if let Some(num) = s.strip_prefix("pack_").and_then(|r| r.strip_suffix(".pak"))
+                && let Ok(id) = num.parse::<u32>()
+            {
+                max_pack = max_pack.max(id);
+            }
+        }
+    }
+    let path = pack_path(folder, max_pack);
+    let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+    let (pack, off) = if len >= PACK_MAX_BYTES { (max_pack + 1, 0) } else { (max_pack, len) };
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(pack_path(folder, pack)).ok()?;
+    let _ = file.seek(SeekFrom::End(0));
+    Some((pack, off, file))
 }
 
 fn store() -> Option<&'static Store> {
@@ -92,9 +190,10 @@ fn store() -> Option<&'static Store> {
             let folder = PathBuf::from(std::env::var_os("VICTORY_TEXTURE_STORE").filter(|v| !v.is_empty() && v != "0")?);
             std::fs::create_dir_all(&folder).ok()?;
             let mut index = HashMap::new();
+            let mut seen = std::collections::HashSet::new();
             if let Ok(text) = std::fs::read_to_string(folder.join("index.txt")) {
                 for (key, entry) in text.lines().filter_map(parse_line) {
-                    // (A blob whose file is gone is no entry.)
+                    seen.insert(entry.loc.blob);
                     index.insert(key, entry);
                 }
             }
@@ -109,30 +208,61 @@ fn store() -> Option<&'static Store> {
             std::thread::Builder::new()
                 .name("texture store".into())
                 .spawn(move || {
-                    let Ok(mut index) =
+                    let Ok(mut index_file) =
                         std::fs::OpenOptions::new().create(true).append(true).open(to.join("index.txt"))
                     else {
                         return;
                     };
+                    let mut active_pack = open_writer_pack(&to);
                     for job in receive {
                         // (The store is made before this thread's first job.)
                         let Some(store) = store() else {
                             continue;
                         };
-                        let Some((blob, bytes, keys)) = kept(store, job) else {
+                        let Some((blob, bytes, made_keys)) = detile_job(store, job) else {
                             continue;
                         };
-                        let path = to.join(format!("{blob:032x}.lv"));
-                        if !path.exists() {
-                            let part = to.join(format!("{blob:032x}.part"));
-                            if std::fs::write(&part, &bytes[..]).is_err() || std::fs::rename(&part, &path).is_err() {
-                                continue;
-                            }
-                            STATS[5].fetch_add(bytes.len() as u64, Relaxed);
+                        if STATS[5].load(Relaxed) + bytes.len() as u64 > disk_limit() {
+                            continue;
                         }
-                        let text: String = keys.iter().map(|(k, e)| line_of(k, e) + "\n").collect();
-                        let _ = index.write_all(text.as_bytes());
-                        let _ = index.flush();
+                        if active_pack.as_ref().is_none_or(|(_, off, _)| *off >= PACK_MAX_BYTES) {
+                            let next_id = active_pack.as_ref().map_or(1, |(id, _, _)| id + 1);
+                            active_pack = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(pack_path(&to, next_id))
+                                .ok()
+                                .map(|f| (next_id, 0u64, f));
+                        }
+                        let Some((pack_id, pack_off, pack_file)) = active_pack.as_mut() else {
+                            continue;
+                        };
+                        let offset = *pack_off;
+                        let Ok(len) = u32::try_from(bytes.len()) else {
+                            continue;
+                        };
+                        if pack_file.write_all(&bytes[..]).is_err() || pack_file.flush().is_err() {
+                            continue;
+                        }
+                        *pack_off = offset + u64::from(len);
+                        STATS[5].fetch_add(u64::from(len), Relaxed);
+                        let loc = BlobRef { blob, pack: *pack_id, offset, len };
+                        let entries: Vec<(Key, Entry)> =
+                            made_keys.into_iter().map(|k| (k, Entry { loc, levels: k.level })).collect();
+                        {
+                            let mut index = store.index.lock().unwrap_or_else(|e| e.into_inner());
+                            for (k, e) in &entries {
+                                index.insert(*k, *e);
+                            }
+                        }
+                        if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= kept_limit() {
+                            store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
+                            store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, bytes);
+                        }
+                        STATS[1].fetch_add(1, Relaxed);
+                        let text: String = entries.iter().map(|(k, e)| line_of(k, e) + "\n").collect();
+                        let _ = index_file.write_all(text.as_bytes());
+                        let _ = index_file.flush();
                     }
                 })
                 .ok()?;
@@ -141,8 +271,9 @@ fn store() -> Option<&'static Store> {
                 index: Mutex::new(index),
                 kept: Mutex::new(HashMap::new()),
                 kept_bytes: AtomicU64::new(0),
+                readers: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(send),
-                seen: Mutex::new(std::collections::HashSet::new()),
+                seen: Mutex::new(seen),
             })
         })
         .as_ref()
@@ -192,9 +323,9 @@ struct Job {
     blob: u128,
 }
 
-/// [`keep`]'s work, on the store's thread: the levels detiled as the host
-/// lays them out, the keys, memory, and what goes to the folder.
-fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)>)> {
+/// [`keep`]'s detile work on the store's thread: returns the blob digest,
+/// detiled levels `0..top`, and index keys to publish once persisted.
+fn detile_job(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<Key>)> {
     let Job { shape, layout, tiled, parts, blob } = job;
     let keys = key_levels(&layout, shape[3]);
     let &(top, _) = keys.iter().max_by_key(|(k, _)| *k)?;
@@ -217,26 +348,13 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
         let len = (pitch * rows).min(end.saturating_sub(at));
         layout.detile(&tiled, i as u32, 0, &mut levels[at..at + len], pitch, len).ok()?;
     }
-    let bytes = Arc::new(levels);
-    let entries: Vec<(Key, Entry)> = made.into_iter().map(|k| (k, Entry { blob, levels: k.level })).collect();
-    {
-        let mut index = store.index.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, e) in &entries {
-            index.insert(*k, *e);
-        }
-    }
-    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
-        store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-        store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, bytes.clone());
-    }
-    STATS[1].fetch_add(1, Relaxed);
-    Some((blob, bytes, entries))
+    Some((blob, Arc::new(levels), made))
 }
 
-/// The larger levels of a texture of `shape` first viewed from `level`,
-/// whose memory from that level on holds `smaller`: levels `0..level` in
-/// the host's layout, if the store has them.
-pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u8>>> {
+/// Fast in-memory index lookup for `shape` first viewed from `level` with
+/// smaller-level bytes `smaller` (~1 us, zero disk I/O): returns the on-disk
+/// [`BlobRef`] so an async `uploads ahead` worker can load and copy it off-thread.
+pub(crate) fn lookup(shape: Shape, level: u32, smaller: &[u8]) -> Option<BlobRef> {
     let store = store()?;
     STATS[2].fetch_add(1, Relaxed);
     let key = Key { shape, level, digest: crate::texture::digest(smaller).0 };
@@ -244,20 +362,57 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
     if entry.levels != level {
         return None;
     }
-    let kept = store.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&entry.blob).cloned();
-    let bytes = match kept {
-        Some(bytes) => bytes,
-        None => {
-            let bytes = Arc::new(std::fs::read(store.folder.join(format!("{:032x}.lv", entry.blob))).ok()?);
-            STATS[4].fetch_add(1, Relaxed);
-            if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
-                store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-                store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.blob, bytes.clone());
-            }
-            bytes
-        }
-    };
     STATS[3].fetch_add(1, Relaxed);
+    Some(entry.loc)
+}
+
+/// Reads the detiled larger levels named by `loc` (from RAM cache if present,
+/// else via lock-free `seek_read` on the sequential `pack_XXXX.pak` handle or
+/// legacy `{blob:032x}.lv` file). Called off-thread by `uploads ahead` workers.
+pub(crate) fn load(loc: BlobRef) -> Option<Arc<Vec<u8>>> {
+    let store = store()?;
+    if let Some(bytes) = store.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&loc.blob).cloned() {
+        return Some(bytes);
+    }
+    let raw = if loc.pack > 0 {
+        let file = {
+            let mut readers = store.readers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = readers.get(&loc.pack) {
+                f.clone()
+            } else {
+                let opened = Arc::new(std::fs::File::open(pack_path(&store.folder, loc.pack)).ok()?);
+                readers.insert(loc.pack, opened.clone());
+                opened
+            }
+        };
+        let mut buf = vec![0u8; loc.len as usize];
+        #[cfg(windows)]
+        {
+            let mut got = 0usize;
+            while got < buf.len() {
+                let n = file.seek_read(&mut buf[got..], loc.offset + got as u64).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                got += n;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut f = file.try_clone().ok()?;
+            f.seek(SeekFrom::Start(loc.offset)).ok()?;
+            f.read_exact(&mut buf).ok()?;
+        }
+        buf
+    } else {
+        std::fs::read(store.folder.join(format!("{:032x}.lv", loc.blob))).ok()?
+    };
+    let bytes = Arc::new(raw);
+    STATS[4].fetch_add(1, Relaxed);
+    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= kept_limit() {
+        store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
+        store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(loc.blob, bytes.clone());
+    }
     Some(bytes)
 }
 
@@ -285,10 +440,18 @@ mod tests {
     #[test]
     fn index_lines_read_back() {
         let key = Key { shape: [1024, 512, 71, 11], level: 3, digest: 0x0123_4567_89ab_cdef_0011_2233_4455_6677 };
-        let entry = Entry { blob: 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100, levels: 3 };
-        let (k, e) = parse_line(&line_of(&key, &entry)).expect("a line");
-        assert_eq!(k, key);
-        assert_eq!((e.blob, e.levels), (entry.blob, entry.levels));
+        let legacy = Entry {
+            loc: BlobRef { blob: 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100, pack: 0, offset: 0, len: 0 },
+            levels: 3,
+        };
+        let (k, e) = parse_line(&line_of(&key, &legacy)).expect("legacy line");
+        assert_eq!((k, e), (key, legacy));
+        let packed = Entry {
+            loc: BlobRef { blob: 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100, pack: 2, offset: 65536, len: 524288 },
+            levels: 3,
+        };
+        let (k2, e2) = parse_line(&line_of(&key, &packed)).expect("packed line");
+        assert_eq!((k2, e2), (key, packed));
         assert!(parse_line("1 2 3").is_none());
     }
 }

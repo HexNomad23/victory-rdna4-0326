@@ -215,12 +215,22 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
-    let stores = programs.is_empty() || programs.iter().any(stores);
+    let (stores, stores_by_address) = if programs.is_empty() {
+        (true, true)
+    } else {
+        programs.iter().fold((false, false), |(s, a), p| {
+            if s && a {
+                (true, true)
+            } else {
+                let (ps, pa) = analyze_stores(p);
+                (s || ps, a || pa)
+            }
+        })
+    };
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -375,43 +385,42 @@ pub(crate) fn builder_runs() -> bool {
 /// (image instructions) and to the program's own scratch memory do not
 /// count: neither reaches a buffer's host copy. After upstream #413,
 /// which leaves scalar-memory stores out and counts image stores.
+/// Single-pass RDNA bytecode scan returning `(stores, stores_by_address)`:
+/// - `stores`: any buffer/scalar/flat/global store or atomic (or indirect jump,
+///   or undecodable code), excluding image instructions and scratch memory.
+/// - `stores_by_address`: any flat or global store or atomic (or undecodable
+///   code), excluding scratch memory.
 #[cfg(windows)]
-fn stores(program: &victory_shader::NativeProgram) -> bool {
+fn analyze_stores(program: &victory_shader::NativeProgram) -> (bool, bool) {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true);
     };
-    code.iter().any(|i| {
+    let (mut any_store, mut addr_store) = (false, false);
+    for i in &code {
         let name = i.name();
         match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Flat | Encoding::Global => {
+                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                    any_store = true;
+                    addr_store = true;
+                    break;
+                }
+            }
+            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem if !any_store => {
+                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                    any_store = true;
+                }
+            }
+            Encoding::Sop1 if !any_store => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    any_store = true;
+                }
+            }
+            _ => {}
         }
-    })
-}
-
-/// Whether a console program can store to memory through raw addresses
-/// (`crate::memory`): a flat or global store or atomic, or code that does
-/// not decode. The programs that only walk ray-tracing structures do not,
-/// whatever they store through views.
-#[cfg(windows)]
-fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-    })
+    }
+    (any_store, addr_store)
 }
 
 #[repr(C)]

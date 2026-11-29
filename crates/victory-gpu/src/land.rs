@@ -252,6 +252,20 @@ impl Pool {
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
+                // Short-burst synchronous helpers awaited by `victory-submit` (+2),
+                // `victory-relay` (+1), and `victory-heap-sync` (+1): run at
+                // ABOVE_NORMAL (+1) to eliminate priority inversions while
+                // remaining idle whenever their parent lane is not waiting.
+                #[cfg(windows)]
+                if matches!(name, "victory-under" | "victory-land" | "victory-records" | "victory-views") {
+                    // SAFETY: adjusts only this worker thread's priority.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::SetThreadPriority(
+                            windows_sys::Win32::System::Threading::GetCurrentThread(),
+                            1, // THREAD_PRIORITY_ABOVE_NORMAL
+                        );
+                    }
+                }
                 pool.help()
             });
         }

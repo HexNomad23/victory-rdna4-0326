@@ -610,6 +610,49 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
 /// clamp is not available.
+pub(crate) fn open_batch_into(
+    list: &HostList,
+    source: (u64, &ID3D12Resource, u64),
+    recent: &[(u64, ID3D12Resource, u64)],
+    needs_uav: bool,
+    table: &mut batch::Table,
+) -> Option<ID3D12Resource> {
+    let c = batch_clamp()?;
+    let budget = list.budget()?;
+    let (jobs, at) = list.scratch(batch::TABLE)?;
+    let (dst, base, before) = list.batch_place()?;
+    if !source.2.is_multiple_of(4) {
+        return None;
+    }
+    // A source there is none of is the first again, which no job names.
+    let mut ids = [0u64; batch::SOURCES];
+    let mut sources = [source.2; batch::SOURCES];
+    ids[0] = source.0;
+    let mut slot = 1usize;
+    for (id, buffer, gpu_va) in recent {
+        if *id == source.0 || !gpu_va.is_multiple_of(4) {
+            continue;
+        }
+        if slot >= batch::SOURCES {
+            break;
+        }
+        // Bound, and read only if a job names it: kept alive like the
+        // copies draws read (`Shadow::refresh`).
+        list.keep(buffer);
+        ids[slot] = *id;
+        sources[slot] = *gpu_va;
+        slot += 1;
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    batch::record(c, &list.list, (&dst, before), budget, sources, jobs, needs_uav);
+    // SAFETY: the list's own upload memory of that many bytes, 256-byte
+    // aligned, until it is reset.
+    unsafe { table.reinit(at, base, ids) };
+    Some(dst)
+}
+
+#[allow(dead_code)]
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),

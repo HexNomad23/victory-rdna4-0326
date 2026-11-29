@@ -166,14 +166,18 @@ pub(super) unsafe fn send(
     };
     let idle = idle_slot(total, q.free.iter().map(|slot| slot.bounce.as_ref().map_or(0, |b| b.1)));
     let Some(mut slot) = idle
-        .map(|index| q.free.swap_remove(index))
+        .map(|index| q.free.remove(index))
         .or_else(|| make_slot(&host.device))
     else {
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
     if slot.bounce.as_ref().is_none_or(|b| b.1 < total) {
-        let size = total.next_power_of_two().max(LEAST);
+        let size = if total <= (4 << 20) {
+            total.next_power_of_two().max(LEAST)
+        } else {
+            total.next_multiple_of(4 << 20)
+        };
         slot.bounce = None;
         let Some(made) = host.uav_buffer(size) else {
             q.free.push(slot);
@@ -229,16 +233,44 @@ pub(super) unsafe fn send(
     Some(slot)
 }
 
-/// A plan's slot, back once its submission has run.
+/// A plan's slot, back once its submission has run. Evicts FIFO-oldest (LRU)
+/// rather than largest-first so steady-state bounce slots never thrash.
 pub(super) fn give_back(slot: Slot) {
-    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(Some(q)) = guard.as_mut() {
+    if slot.bounce.as_ref().is_some_and(|b| b.1 > (64 << 20)) {
+        super::drop_async(slot);
+        return;
+    }
+    let limit = if crate::residency::critical_commit() {
+        64 << 20
+    } else if crate::residency::pressured() {
+        128 << 20
+    } else {
+        192 << 20
+    };
+    let dropped: Vec<Slot> = {
+        let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(q)) = guard.as_mut() else {
+            return;
+        };
         q.free.push(slot);
+        let mut total: u64 = q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum();
+        if total <= limit && q.free.len() <= 24 {
+            return;
+        }
+        let mut out = Vec::new();
+        while (total > limit || q.free.len() > 24) && !q.free.is_empty() {
+            let removed = q.free.remove(0);
+            total -= removed.bounce.as_ref().map_or(0, |b| b.1);
+            out.push(removed);
+        }
+        out
+    };
+    if !dropped.is_empty() {
+        super::drop_async(dropped);
     }
 }
 
-/// Releases excess idle VRAM bounce buffers so copy-queue uploads never push
-/// discrete VRAM into WDDM Shared System Memory.
+/// Releases oldest idle VRAM bounce buffers down to `keep_bytes`.
 pub(super) fn trim(keep_bytes: u64) {
     let dropped: Vec<Slot> = {
         let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,7 +283,6 @@ pub(super) fn trim(keep_bytes: u64) {
         if keep_bytes == 0 {
             std::mem::take(&mut q.free)
         } else {
-            q.free.sort_by_key(|s| std::cmp::Reverse(s.bounce.as_ref().map_or(0, |b| b.1)));
             let mut total: u64 = q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum();
             let mut out = Vec::new();
             while total > keep_bytes && !q.free.is_empty() {

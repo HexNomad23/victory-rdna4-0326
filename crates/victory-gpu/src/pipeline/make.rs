@@ -584,6 +584,40 @@ fn slow_limit() -> usize {
     })
 }
 
+/// Higher slow-pipeline concurrency during initial world load so slow early
+/// pipelines finish in parallel before gameplay starts, then drop back to
+/// [`slow_limit`] once [`boot_loading`] ends.
+fn slow_limit_boot() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
+            usize::MAX
+        } else {
+            let env_workers = std::env::var("VICTORY_PIPELINE_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok());
+            (worker_count(env_workers, std::thread::available_parallelism().map_or(2, |n| n.get())) / 2).max(2)
+        }
+    })
+}
+
+static BOOT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// True during startup / initial world loading until the first major pipeline
+/// wave (`PEAK >= 256`) drains (`WAITING <= 8`), or after `frame >= 2400`.
+fn boot_loading() -> bool {
+    if BOOT_DONE.load(Ordering::Relaxed) {
+        return false;
+    }
+    if crate::frame::current() >= 2400
+        || (PEAK.load(Ordering::Relaxed) >= 256 && WAITING.load(Ordering::Relaxed) <= 8)
+    {
+        BOOT_DONE.store(true, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -700,7 +734,8 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let limit = if boot_loading() { slow_limit_boot() } else { slow_limit() };
+        if let Some(p) = queue.pop(screens_only, limit) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -751,15 +786,35 @@ fn spawn_worker(screens_only: bool) -> bool {
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself
             // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+            // During the startup/world-load pipeline wave (`boot_loading()`),
+            // run at NORMAL so all `early-pipelines.txt` PSOs finish loading
+            // from `DxcCache` / library BEFORE gameplay begins, then permanently
+            // auto-demote to LOWEST once the initial wave drains.
             let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            let mut demoted = !lowest;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let priority = if !lowest {
+                    THREAD_PRIORITY_BELOW_NORMAL
+                } else if boot_loading() {
+                    THREAD_PRIORITY_NORMAL
+                } else {
+                    demoted = true;
+                    THREAD_PRIORITY_LOWEST
+                };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
             loop {
                 let p = next(screens_only);
+                if !demoted && !boot_loading() {
+                    demoted = true;
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                    }
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)

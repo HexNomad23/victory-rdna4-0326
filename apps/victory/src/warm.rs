@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
 
-/// Pipelines a process makes before another takes its place: the compiler's
-/// and the translations' memory goes with it.
-const AT_ONCE: usize = 40;
+/// Pipelines a process makes before another takes its place: amortizes the
+/// 252 MB known-pipelines/shaders file parse & D3D12 device setup across a
+/// 200-pipeline batch while keeping per-worker compiler memory well bounded.
+const AT_ONCE: usize = 200;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
@@ -28,6 +29,8 @@ fn folder() -> Result<PathBuf> {
 
 fn select_pipelines(
     keys: &[String],
+    stages: &[u8],
+    stage_mask: Option<u8>,
     done: &HashSet<&str>,
     bad: &HashSet<String>,
     early: &HashSet<&str>,
@@ -42,6 +45,7 @@ fn select_pipelines(
             (again || !done.contains(key))
                 && (again || !bad.contains(key))
                 && (!used || early.contains(key))
+                && stage_mask.is_none_or(|mask| stages.get(n).copied().unwrap_or(0) & mask != 0)
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
@@ -49,17 +53,29 @@ fn select_pipelines(
     all
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    stages_arg: Option<String>,
+    these: Option<String>,
+) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    let stage_mask = match stages_arg.as_deref() {
+        Some(spec) => Some(known::stage_mask(spec).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join(known::WARM_BAD_FILE);
     let keys = known::keys(&dir);
+    let stage_bits = if stage_mask.is_some() { known::stages(&dir) } else { Vec::new() };
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -77,17 +93,24 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
+    let all = select_pipelines(&keys, &stage_bits, stage_mask, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let scope = match (&stages_arg, used) {
+        (Some(s), true) => format!(" [used + stages={s}]"),
+        (Some(s), false) => format!(" [stages={s}]"),
+        (None, true) => " [used]".to_owned(),
+        (None, false) => String::new(),
+    };
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make{scope}, {jobs} processes",
         keys.len(),
         done.len(),
         bad.len(),
         all.len()
     );
-    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let _ = std::io::stdout().flush();
+    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize, Instant::now()));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -104,19 +127,30 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             state.0.push(ms);
             state.1 += usize::from(!there);
             let count = state.0.len();
-            if count.is_multiple_of(1000) {
-                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+            let total = all.len();
+            let elapsed = began.elapsed().as_secs_f64();
+            if count == total || count.is_multiple_of(100) || state.3.elapsed() >= Duration::from_secs(2) {
+                state.3 = Instant::now();
+                let pct = if total > 0 { count as f64 * 100.0 / total as f64 } else { 100.0 };
+                let eta = if count > 0 && count < total {
+                    elapsed * (total - count) as f64 / count as f64
+                } else {
+                    0.0
+                };
+                println!("  [{pct:5.1}%] {count} / {total} pipelines | {elapsed:.0} s elapsed | ETA ~{eta:.0} s");
+                let _ = std::io::stdout().flush();
             }
             drop(state);
             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
+            let _ = std::io::stdout().flush();
             let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
             lock(&state).2 += 1;
         },
     )?;
-    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (mut times, refused, crashed, _) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
@@ -183,8 +217,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn start_worker(these: &[usize]) -> Result<Child> {
-    use std::os::windows::process::CommandExt;
-    const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     Command::new(&exe)
@@ -192,7 +224,6 @@ fn start_worker(these: &[usize]) -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(IDLE_PRIORITY_CLASS)
         .spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
 }
@@ -397,14 +428,22 @@ mod tests {
         let bad = known::parse_bad_keys(&bad_text, "1111111111111111");
         assert_eq!(bad, HashSet::from([k_bad_current.clone(), k_legacy_bad]));
 
+        let stage_bits = vec![1 << 0, 1 << 5, 1 << 7, 1 << 0, (1 << 7) | (1 << 1)];
         // Early non-done/non-bad first (k_fresh = 4), then stale-fingerprint k_bad_old (2).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, false, false, None), vec![4, 2]);
+        assert_eq!(select_pipelines(&keys, &stage_bits, None, &done, &bad, &early, false, false, None), vec![4, 2]);
+        // Stage filter picks only mesh pipelines (indices 4 and 2).
+        let mesh_mask = known::stage_mask("mesh").unwrap();
+        assert_eq!(select_pipelines(&keys, &stage_bits, Some(mesh_mask), &done, &bad, &early, false, false, None), vec![4, 2]);
+        // Stage filter picks compute (index 1) only when --again retries it.
+        let compute_mask = known::stage_mask("compute").unwrap();
+        assert_eq!(select_pipelines(&keys, &stage_bits, Some(compute_mask), &done, &bad, &early, false, false, None), Vec::<usize>::new());
+        assert_eq!(select_pipelines(&keys, &stage_bits, Some(compute_mask), &done, &bad, &early, true, false, None), vec![1]);
         // --again retries done and bad pipelines (early indices 1, 4 first, then 0, 2, 3).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, false, None), vec![1, 4, 0, 2, 3]);
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, true, None), vec![1, 4]);
+        assert_eq!(select_pipelines(&keys, &stage_bits, None, &done, &bad, &early, true, false, None), vec![1, 4, 0, 2, 3]);
+        assert_eq!(select_pipelines(&keys, &stage_bits, None, &done, &bad, &early, true, true, None), vec![1, 4]);
         // Simulating VICTORY_WARM_BAD=0 clears bad while still honoring done.
         assert_eq!(
-            select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None),
+            select_pipelines(&keys, &stage_bits, None, &done, &HashSet::new(), &early, false, false, None),
             vec![1, 4, 2, 3]
         );
     }

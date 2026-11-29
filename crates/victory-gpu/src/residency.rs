@@ -122,14 +122,14 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    // Latch pressure only when genuinely short on RAM/commit (<= 2 GiB free
-    // physical or <= 1.5 GiB commit) so a 32 GiB host running GTA 6 at ~3 GiB
-    // free physical RAM does not permanently throttle texture streaming or
-    // destroy its active command-list pools every second.
+    // Latch pressure BEFORE Windows enters memory-compression / pagefile-thrashing
+    // (<= 3 GiB free physical or <= 2 GiB free commit; clear at 4.5 / 3 GiB) so
+    // transient 2.5-3.0 GiB WDDM commit headroom with 7+ GiB free RAM never
+    // permanently throttles async texture streaming.
     if was {
-        physical < 3584 * MIB || commit < 2560 * MIB
+        physical < 4608 * MIB || commit < 3072 * MIB
     } else {
-        physical <= 2048 * MIB || commit <= 1536 * MIB
+        physical <= 3072 * MIB || commit <= 2048 * MIB
     }
 }
 
@@ -140,6 +140,7 @@ pub(crate) fn refresh() {
     }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
@@ -168,20 +169,30 @@ pub(crate) fn headroom() -> Option<u64> {
     (bytes != u64::MAX).then_some(bytes)
 }
 
+/// Latest sampled Windows commit headroom (bytes), refreshed on `sweep()` and
+/// every 32 ms during active texture admission. Returns `None` when
+/// `VICTORY_RESIDENCY=0` or before the first sample.
+pub(crate) fn available_commit() -> Option<u64> {
+    if !on() {
+        return None;
+    }
+    let bytes = AVAILABLE_COMMIT.load(Ordering::Relaxed);
+    (bytes != u64::MAX).then_some(bytes)
+}
+
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit or physical headroom is critically low (< 1 GiB) or
-/// an allocation just failed with `E_OUTOFMEMORY`, requiring emergency trimming.
+/// True when OS commit headroom is critically low (< 1 GiB) or an allocation
+/// just failed with `E_OUTOFMEMORY`, requiring emergency trimming. Do not
+/// trigger on transient physical RAM dips while commit headroom is healthy.
 pub(crate) fn critical_commit() -> bool {
     if !on() {
         return false;
     }
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
-        || sample_commit(now) < 1024 * MIB
-        || HEADROOM.load(Ordering::Relaxed) < 1024 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1024 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -217,12 +228,12 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 1536 * MIB));
-        assert!(next_pressure(false, 2048 * MIB, 16 * GIB));
-        assert!(next_pressure(true, 3072 * MIB, 8 * GIB));
-        assert!(next_pressure(true, 8 * GIB, 2048 * MIB));
-        assert!(!next_pressure(true, 3584 * MIB, 2560 * MIB));
-        assert!(!next_pressure(false, 3 * GIB, 2 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 2048 * MIB));
+        assert!(next_pressure(false, 3072 * MIB, 16 * GIB));
+        assert!(next_pressure(true, 4096 * MIB, 8 * GIB));
+        assert!(next_pressure(true, 8 * GIB, 2560 * MIB));
+        assert!(!next_pressure(true, 4608 * MIB, 3072 * MIB));
+        assert!(!next_pressure(false, 4 * GIB, 3 * GIB));
     }
 
     #[test]

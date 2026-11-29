@@ -263,16 +263,21 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // Always elevate the three single-threaded critical-path pipeline threads
-    // (`victory-submit`, `victory-heap-sync`, `victory-relay`) slightly (+1)
-    // so parallel worker pools (`VICTORY_THIN`, `victory-land`, `dstorage`)
-    // never preempt them on uniform-cache 8C/8T CPUs.
-    if matches!(what, "victory-submit" | "victory-heap-sync" | "victory-relay") {
-        // SAFETY: raises only this critical-path thread's priority by +1.
+    // Elevate critical-path pipeline threads: `victory-submit` is the single
+    // serial GPU command-processor lane (+2 HIGHEST), while the synchronous
+    // helpers it/relay/heap-sync wait on run at +1 ABOVE_NORMAL so NORMAL
+    // game/IO threads never cause priority inversions.
+    let prio = match what {
+        "victory-submit" => Some(2), // THREAD_PRIORITY_HIGHEST
+        "victory-heap-sync" | "victory-relay" | "victory-aside" | "victory-late-wait" => Some(1), // THREAD_PRIORITY_ABOVE_NORMAL
+        _ => None,
+    };
+    if let Some(prio) = prio {
+        // SAFETY: adjusts only this critical-path thread's priority.
         unsafe {
             windows_sys::Win32::System::Threading::SetThreadPriority(
                 windows_sys::Win32::System::Threading::GetCurrentThread(),
-                1, // THREAD_PRIORITY_ABOVE_NORMAL
+                prio,
             );
         }
     }

@@ -121,15 +121,21 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
     if on_card() {
-        256 << 20
+        192 << 20
+    } else if crate::residency::upload_refused() {
+        0
+    } else if crate::residency::critical_commit() {
+        128 << 20
+    } else if crate::residency::pressured() {
+        160 << 20
     } else if crate::residency::limited_host_ram() {
         192 << 20
     } else {
-        384 << 20
+        256 << 20
     }
 }
 
-/// Drops idle submission upload buffers down to `keep_bytes` (called by `sweep`).
+/// Drops oldest idle submission upload buffers down to `keep_bytes` (called by `sweep`).
 pub(super) fn trim(keep_bytes: u64) {
     let dropped: Vec<Memory> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,7 +145,6 @@ pub(super) fn trim(keep_bytes: u64) {
         if keep_bytes == 0 {
             std::mem::take(&mut *spare)
         } else {
-            spare.sort_by_key(|m| std::cmp::Reverse(m.size));
             let mut total: u64 = spare.iter().map(|m| m.size).sum();
             let mut out = Vec::new();
             while total > keep_bytes && !spare.is_empty() {
@@ -162,7 +167,7 @@ pub(super) fn trim(keep_bytes: u64) {
 /// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
 /// card-1), so it is a loss while the card waits for that thread: off by
 /// default.
-fn on_card() -> bool {
+pub(super) fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
@@ -170,14 +175,23 @@ fn on_card() -> bool {
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.size >= size)
+            .min_by_key(|(_, m)| m.size)
+            .map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            return Some(spare.remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // 2/4 MiB powers of two below 4 MiB, then 4 MiB granularity above 4 MiB so
+    // a 17 MiB upload allocates 20 MiB instead of wasting 15 MiB on a 32 MiB bucket.
+    let size = if size <= (4 << 20) {
+        size.max(2 << 20).next_power_of_two()
+    } else {
+        size.next_multiple_of(4 << 20)
+    };
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -191,13 +205,29 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     })
 }
 
-/// The submission has run.
+/// The submission has run. Evicts FIFO-oldest (LRU) rather than largest-first
+/// so the 16-24 MiB buffers used every frame stay hot instead of thrashing,
+/// while rare > 64 MiB spikes are released immediately.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    if memory.size > (64 << 20) {
+        super::drop_async(memory);
+        return;
+    }
+    let limit = kept();
+    let dropped: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        let mut out = Vec::new();
+        while total > limit && !spare.is_empty() {
+            let removed = spare.remove(0);
+            total -= removed.size;
+            out.push(removed);
+        }
+        out
+    };
+    if !dropped.is_empty() {
+        super::drop_async(dropped);
     }
 }
 
@@ -221,7 +251,7 @@ pub(super) struct Own {
 }
 
 /// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 4096;
+const RUNS_AT_A_TIME: usize = 1024;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -261,28 +291,52 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
-                }
-            }
-        }
-    };
-    crate::land::each_under(work.len(), &one);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    // Chunk large bulk runs (~512 KiB slices) and fuse both pair-packing and
+    // bulk memcpy into ONE parallel dispatch so `victory-submit` pays only one
+    // thread-pool wakeup/barrier per submission instead of two.
+    const BULK_SLICE: usize = 512 << 10;
+    let mut bulk_jobs: Vec<(usize, usize, usize)> = Vec::with_capacity(moves.len());
+    for (src, dst, len) in moves {
+        if len <= BULK_SLICE {
+            bulk_jobs.push((src, dst, len));
+        } else {
+            let mut off = 0;
+            while off < len {
+                let n = (len - off).min(BULK_SLICE);
+                bulk_jobs.push((src + off, dst + off, n));
+                off += n;
+            }
+        }
+    }
+    let work_n = work.len();
+    let total_jobs = work_n + bulk_jobs.len();
+    let fused = |i: usize| {
+        if i < work_n {
+            let (from, ranges, to) = work[i];
+            let mut to = to as *mut [u32; 2];
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            }
+        } else {
+            let (src, dst, n) = bulk_jobs[i - work_n];
+            // SAFETY: non-overlapping slices within `Card::staging` and `send::Memory`.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n) };
+        }
+    };
+    crate::land::each_under(total_jobs, &fused);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }

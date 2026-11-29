@@ -202,8 +202,8 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// The job of a record packed as `(offset << 8) | ((kind & 15) << 4) | (source & 3)`.
+    known: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Table {
@@ -213,10 +213,26 @@ impl Table {
     /// `at` is [`TABLE`] bytes of mapped upload memory, 4-byte aligned, that
     /// live until the list that reads them is recorded and is not run
     /// before.
+    #[allow(dead_code)]
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
+        let mut table = Table::default();
+        // SAFETY: the caller's.
+        unsafe { table.reinit(at, base, sources) };
+        table
+    }
+
+    /// Reuses this table's heap buffers for a new batch pass at `at`.
+    ///
+    /// # Safety
+    /// Same requirements as [`Table::new`].
+    pub(crate) unsafe fn reinit(&mut self, at: *mut u8, base: u32, sources: [u64; SOURCES]) {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        self.at = at as usize;
+        self.base = base;
+        self.sources = sources;
+        self.times.clear();
+        self.known.clear();
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -227,7 +243,7 @@ impl Table {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let key = (u64::from(offset) << 8) | u64::from((kind & 0xf) << 4) | u64::from(source & 3);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
         if let Some(&i) = self.known.get(&key)
@@ -244,13 +260,10 @@ impl Table {
         }
         self.times.push(1);
         self.known.insert(key, i);
-        // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+        let entry = [job(source, kind, 1), offset, self.base + i * SLOT, 0];
+        // SAFETY: inside the table: fewer than [`JOBS`] jobs before it; 16-byte aligned.
         unsafe {
-            let to = table.add(4 + 4 * i as usize);
-            to.write_volatile(job(source, kind, 1));
-            to.add(1).write_volatile(offset);
-            to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
+            table.add(4 + 4 * i as usize).cast::<[u32; 4]>().write_volatile(entry);
             table.write_volatile(i + 1);
         }
         Some(place(i))

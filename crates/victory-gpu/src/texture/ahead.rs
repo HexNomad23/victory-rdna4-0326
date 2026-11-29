@@ -32,10 +32,12 @@ pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
-const MOST: u64 = 192 << 20;
-/// Bytes and textures of one submission at most (4 MiB / 16 textures doubles
-/// copy-queue throughput while keeping latency ~1 ms so `flip_now()` fires fast).
-const BATCH: (u64, usize) = (4 << 20, 16);
+const MOST: u64 = 256 << 20;
+/// Bytes and textures of one copy-queue group submission at most (up to 12
+/// same-zone textures / 3 MiB per `ExecuteCommandLists` + `Signal` finishes in
+/// <0.5 ms on the copy queue so `flip_now()` exposes groups immediately and any
+/// synchronous bake wait sees sub-millisecond tail latency).
+const BATCH: (u64, usize) = (3 << 20, 12);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -47,11 +49,31 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
 }
 
+/// Pooled staging slice carrying `texstore` prefill mips `0..levels` for an
+/// async `ahead` copy-queue upload (0 per-texture `CreateCommittedResource`).
+struct PrefillStaged {
+    _piece: Option<crate::pool::StagingPiece>,
+    buffer: ID3D12Resource,
+    base: u64,
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    levels: u32,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded and `StagingPiece` returns to a
+// mutex-guarded pool on drop after GPU copy fence completion.
+unsafe impl Send for PrefillStaged {}
+
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
+    resource: usize,
     asked: std::time::Instant,
+    /// Optional `texstore` mip-0..levels blob to load & copy asynchronously on
+    /// the copy queue (eliminates disk reads on `victory-list` and unpooled
+    /// upload buffers on `victory-submit`).
+    prefill: Mutex<Option<(u32, crate::texstore::BlobRef)>>,
+    prefill_staged: Mutex<Option<PrefillStaged>>,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
@@ -104,23 +126,26 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    // (`VICTORY_RESIDENCY=1`: scale in-flight budget by live commit headroom
-    // and only block when `admit_texture_pass(false)` fails — already-committed
-    // staging pool blocks stay reusable even when OS growth is paused.)
+    // (`VICTORY_RESIDENCY=1`: `ahead` staging pieces are ephemeral and recycle
+    // every 250 ms out of `pool::STAGING`, so keep generous async throughput
+    // on 32 GiB hosts unless commit is critically low.)
     let most = if crate::residency::critical_commit() {
-        24 << 20
+        32 << 20
     } else if crate::residency::pressured() {
-        64 << 20
+        96 << 20
+    } else if crate::residency::limited_host_ram() {
+        160 << 20
     } else {
         MOST
     };
+    let never_uploaded = copy.uploaded_after.load(Relaxed) == u64::MAX;
     if !crate::residency::admit_texture_pass(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || !crate::pool::fresh(&copy.texture)
+        || (!crate::pool::fresh(&copy.texture) && !never_uploaded)
         || super::host_wrote(resource as usize)
         || crate::resource::alias_of(resource).is_some()
     {
@@ -147,7 +172,16 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let prefill = copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        resource: resource as usize,
+        asked: std::time::Instant::now(),
+        prefill: Mutex::new(prefill),
+        prefill_staged: Mutex::new(None),
+        then: Mutex::new(Some(Vec::new())),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
@@ -157,6 +191,12 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 pub(crate) fn send(job: &Arc<Job>) {
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
     QUEUE.1.notify_one();
+}
+
+/// Lock-free check whether `copy` already has an async copy-queue upload in
+/// flight (used by non-bake `upload_from` to skip blocking `victory-list`).
+pub(crate) fn is_pending(copy: &HostTexture) -> bool {
+    copy.ahead.load(Relaxed) == PENDING
 }
 
 /// A list is about to record an upload into `copy`: one on its way here runs
@@ -201,7 +241,10 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                 .clamp(1, 8);
             for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
-                std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
+                std::thread::Builder::new()
+                    .name(format!("uploads ahead {n}"))
+                    .spawn(move || worker.work())
+                    .ok()?;
             }
             Some(Queue(queue))
         })
@@ -288,17 +331,52 @@ impl Worker {
                     }
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
-                let mut bytes = 0;
-                while bytes < BATCH.0 && jobs.len() < BATCH.1
-                    && let Some(job) = queue.pop_front()
-                {
-                    bytes += job.staging.read as u64;
-                    jobs.push(job);
+                // Zone-grouped batching: pop the front job and pull same-zone
+                // neighbors (matching 16 MiB title-memory region `memory >> 24`)
+                // from the front window so copy-queue submissions upload
+                // coherent city-zone texture clusters together.
+                let mut bytes = 0u64;
+                if let Some(first) = queue.pop_front() {
+                    let zone = (first.staging.memory as u64) >> 24;
+                    bytes += first.staging.read as u64;
+                    jobs.push(first);
+                    let scan = queue.len().min(48);
+                    let mut idx = 0usize;
+                    let mut scanned = 0usize;
+                    while scanned < scan && idx < queue.len() && bytes < BATCH.0 && jobs.len() < BATCH.1 {
+                        scanned += 1;
+                        if ((queue[idx].staging.memory as u64) >> 24) == zone {
+                            if let Some(job) = queue.remove(idx) {
+                                bytes += job.staging.read as u64;
+                                jobs.push(job);
+                                continue;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    while bytes < BATCH.0 && jobs.len() < BATCH.1
+                        && let Some(job) = queue.pop_front()
+                    {
+                        bytes += job.staging.read as u64;
+                        jobs.push(job);
+                    }
                 }
             }
-            // Refresh/detile on CPU while the opposite slot executes on the GPU!
+            // Refresh/detile + load any `texstore` mip-0 prefills off-thread
+            // while the opposite copy-queue slot executes on the GPU!
             for job in &jobs {
                 job.staging.refresh();
+                job.prepare_prefill();
+            }
+            // Re-poll the opposite slot right after CPU detiling (typically 2-8 ms)
+            // so completed GPU copies fire `flip_now()` in the SAME frame instead
+            // of waiting an extra batch (~1.8 frames).
+            if self.slots[other].fence_value != 0 {
+                // SAFETY: valid fence query.
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                if completed >= self.slots[other].fence_value {
+                    self.drain_slot(other);
+                }
             }
             // Ensure `cur` slot is free before resetting its allocator/list.
             self.drain_slot(cur);
@@ -336,10 +414,69 @@ impl Worker {
 }
 
 impl Job {
+    /// Loads any queued `texstore` mip-0..levels blob off-thread (from the
+    /// sequential zone pack file) and copies it into a pooled `STAGING` slice.
+    fn prepare_prefill(&self) {
+        let Some((levels, loc)) = self.prefill.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some((footprints, total)) = super::prefill_footprints(&host.device, &self.copy.texture, levels) else {
+            return;
+        };
+        let Some(bytes) = crate::texstore::load(loc) else {
+            return;
+        };
+        if total as usize > bytes.len() {
+            return;
+        }
+        let (piece, buffer, base, data) = match crate::pool::staging_for(host, total, false) {
+            Some((p, b, off, ptr, _)) => (Some(p), b, off, ptr),
+            None => match host.upload_buffer(total) {
+                Some((b, ptr)) => (None, b, 0, ptr),
+                None => return,
+            },
+        };
+        // SAFETY: the staging slice holds at least `total` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
+        *self.prefill_staged.lock().unwrap_or_else(|e| e.into_inner()) = Some(PrefillStaged {
+            _piece: piece,
+            buffer,
+            base,
+            footprints,
+            levels,
+        });
+    }
+
     /// # Safety
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        if let Some(p) = self.prefill_staged.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            for (i, footprint) in p.footprints.iter().enumerate() {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: unsafe { std::mem::transmute_copy(texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: unsafe { std::mem::transmute_copy(&p.buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: p.base + footprint.Offset,
+                            ..*footprint
+                        },
+                    },
+                };
+                // SAFETY: the caller's.
+                unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            }
+        }
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -364,6 +501,13 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
+        if let Some(prefill) = job.prefill_staged.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            job.copy.prefilled.store(prefill.levels, Relaxed);
+            crate::texstore::PREFILLED.fetch_add(1, Relaxed);
+            crate::texlate::whole(job.resource);
+            // `prefill` drops here after the copy fence completed, returning
+            // its `StagingPiece` back to `pool::STAGING`.
+        }
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
