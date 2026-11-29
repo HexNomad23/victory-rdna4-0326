@@ -100,17 +100,32 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync:
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    /// Cached `ID3D12GraphicsCommandList7` queried once at creation (avoids
+    /// per-barrier COM `QueryInterface` + `Release` on RDNA 4 Enhanced Barriers).
+    list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
+        use windows::core::Interface;
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
         Self {
             list,
+            list7,
             any: AtomicBool::new(false),
             held: Mutex::new(Held { barriers: Vec::new(), keys: BarrierKeys::new(), has_global_uav: false }),
         }
+    }
+
+    /// Raw command list WITHOUT flushing pending barriers: safe ONLY for pure
+    /// D3D12 state-setting calls (`Set*Root*`, `SetPipelineState`, `IASet*`,
+    /// `OMSet*`, `RSSet*`), allowing consecutive stage/target/depth transitions
+    /// to coalesce into one `ResourceBarrier` call before `Draw`/`Dispatch`.
+    #[inline(always)]
+    pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -174,7 +189,6 @@ impl Rec {
     /// # Safety
     /// An open command list.
     pub(crate) unsafe fn global_barrier(&self, barrier: D3D12_GLOBAL_BARRIER) -> bool {
-        use windows::core::Interface;
         static ENHANCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let supported = *ENHANCED.get_or_init(|| {
             let Some(host) = crate::host::host() else {
@@ -194,12 +208,12 @@ impl Rec {
         if !supported {
             return false;
         }
+        let Some(list7) = &self.list7 else {
+            return false;
+        };
         if self.any.load(Relaxed) {
             self.flush();
         }
-        let Ok(list7) = self.list.cast::<ID3D12GraphicsCommandList7>() else {
-            return false;
-        };
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: 1,

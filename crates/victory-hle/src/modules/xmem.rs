@@ -202,6 +202,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
+        victory_gpu::note_placeholder(at as usize, size);
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
@@ -2010,11 +2011,6 @@ mod pool {
     }
 
     fn serve(pool: &Pool) {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-        };
-        // SAFETY: a plain call on our own thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
         let mut batches = pool.batches.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let Some(batch) = batches.front().cloned() else {

@@ -127,10 +127,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
     // (`VICTORY_RESIDENCY=1`: `ahead` staging pieces are ephemeral and recycle
-    // every 250 ms out of `pool::STAGING`, so keep generous async throughput
-    // on 32 GiB hosts unless commit is critically low.)
-    let most = if crate::residency::critical_commit() {
+    // every 250 ms out of `pool::STAGING`. Keep >= 64 MiB unless commit is
+    // dangerously low (< 768 MiB) so driving never spirals into synchronous
+    // direct-list fallback staging spikes.)
+    let most = if crate::residency::available_commit().is_some_and(|c| c < 768 << 20) {
         32 << 20
+    } else if crate::residency::critical_commit() {
+        64 << 20
     } else if crate::residency::pressured() {
         96 << 20
     } else if crate::residency::limited_host_ram() {
@@ -205,6 +208,10 @@ impl Job {
     /// Title memory `(address, bytes)` covered by this upload job.
     pub(crate) fn memory(&self) -> (usize, usize) {
         self.staging.memory()
+    }
+
+    pub(crate) fn last_print(&self) -> u64 {
+        self.staging.last_print.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

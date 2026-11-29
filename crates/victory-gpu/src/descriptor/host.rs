@@ -1502,7 +1502,7 @@ const TABLED_GRACE: u64 = 2;
 
 /// Frames for which a record copied into a slot a draw read through a
 /// table is left to such a draw ([`HostHeap::copied_tabled`]).
-const COPIED_FRAMES: u32 = 6;
+const COPIED_FRAMES: u32 = 32;
 
 /// Frames a record copied into any other slot waits for one, before it is
 /// taken for one shaders pick by index ([`HostHeap::copied_wait`]).
@@ -1738,25 +1738,75 @@ impl TextureQueue {
             partial.sort_unstable_by(newest_first);
             out.extend(partial);
         }
-        // 3. Unmapped waiting slots: oldest-due first so nothing ever starves for >500 frames.
-        let rem = max.saturating_sub(out.len());
-        if rem > 0 && !unmapped.is_empty() {
-            if unmapped.len() > rem {
-                unmapped.select_nth_unstable_by(rem, oldest_due_first);
-                unmapped.truncate(rem);
+        // Reserve a bounded anti-starvation quota for post-upload dynamic
+        // texture rechecks (oldest-due first) on large passes (`max >= 256`) so
+        // CPU-written textures in new zones never starve behind fresh uploads
+        // while keeping small limited passes strictly ordered.
+        let mut recheck_quota = if max >= 256 {
+            (max / 16).min(128).min(recheck.len())
+        } else {
+            0
+        };
+        let mut recheck_tail: Vec<(u32, u64)> = Vec::new();
+        if recheck_quota > 0 {
+            let mut ranked: Vec<(u32, u64, u64)> = recheck
+                .into_iter()
+                .map(|(i, w)| (i, w, w))
+                .collect();
+            if ranked.len() > recheck_quota {
+                ranked.select_nth_unstable_by(recheck_quota, oldest_due_first);
+                recheck_tail = ranked.drain(recheck_quota..).map(|(i, w, _)| (i, w)).collect();
+            } else {
+                recheck_quota = ranked.len();
             }
-            unmapped.sort_unstable_by(oldest_due_first);
-            out.extend(unmapped.into_iter().map(|(i, w, _)| (i, w)));
-        }
-        // 4. Post-upload rechecks last.
-        let rem = max.saturating_sub(out.len());
-        if rem > 0 && !recheck.is_empty() {
-            if recheck.len() > rem {
-                recheck.select_nth_unstable_by(rem, newest_first);
-                recheck.truncate(rem);
+            ranked.sort_unstable_by(oldest_due_first);
+            let reserved: Vec<(u32, u64)> = ranked.into_iter().map(|(i, w, _)| (i, w)).collect();
+            // Fill primary buckets up to `max - recheck_quota`, then append
+            // reserved rechecks + any remaining rechecks if budget allows.
+            let main_cap = max.saturating_sub(recheck_quota);
+            if out.len() > main_cap {
+                out.truncate(main_cap);
             }
-            recheck.sort_unstable_by(newest_first);
-            out.extend(recheck);
+            let rem = main_cap.saturating_sub(out.len());
+            if rem > 0 && !unmapped.is_empty() {
+                if unmapped.len() > rem {
+                    unmapped.select_nth_unstable_by(rem, oldest_due_first);
+                    unmapped.truncate(rem);
+                }
+                unmapped.sort_unstable_by(oldest_due_first);
+                out.extend(unmapped.into_iter().map(|(i, w, _)| (i, w)));
+            }
+            out.extend(reserved);
+            let rem = max.saturating_sub(out.len());
+            if rem > 0 && !recheck_tail.is_empty() {
+                if recheck_tail.len() > rem {
+                    recheck_tail.select_nth_unstable_by(rem, newest_first);
+                    recheck_tail.truncate(rem);
+                }
+                recheck_tail.sort_unstable_by(newest_first);
+                out.extend(recheck_tail);
+            }
+        } else {
+            // 3. Unmapped waiting slots: oldest-due first so nothing ever starves for >500 frames.
+            let rem = max.saturating_sub(out.len());
+            if rem > 0 && !unmapped.is_empty() {
+                if unmapped.len() > rem {
+                    unmapped.select_nth_unstable_by(rem, oldest_due_first);
+                    unmapped.truncate(rem);
+                }
+                unmapped.sort_unstable_by(oldest_due_first);
+                out.extend(unmapped.into_iter().map(|(i, w, _)| (i, w)));
+            }
+            // 4. Post-upload rechecks (newest first).
+            let rem = max.saturating_sub(out.len());
+            if rem > 0 && !recheck.is_empty() {
+                if recheck.len() > rem {
+                    recheck.select_nth_unstable_by(rem, newest_first);
+                    recheck.truncate(rem);
+                }
+                recheck.sort_unstable_by(newest_first);
+                out.extend(recheck);
+            }
         }
         out
     }
@@ -1830,6 +1880,7 @@ impl TextureQueue {
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
+            w.written = uploaded;
             w.away = 0;
             w.since = 0;
             w.waited = false;
@@ -5144,24 +5195,32 @@ impl HostHeap {
             return None;
         };
         if shown != key {
-            // Views of other textures in the memory this one describes
-            // are stale: their host slots read nothing from here on, and
-            // let go of the host copies they held.
-            // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer(index, Some(&view), for_draw);
+            let live_tex = |v: &View| {
+                is_texture_view(v)
+                    && !matches!(v, View::Placed(false, _, d) if (u64::from(d[10]) | u64::from(d[11]) << 32) == 0)
+            };
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
             // here when a draw reads the slot through a table.
             let waiting = if for_draw { None } else { view.waiting_texture() };
+            // A placed texture whose host copy is ALREADY uploaded and covers
+            // the requested mip (`ready_for_view`) can be mirrored directly
+            // without wiping the slot or re-queuing it into `TextureQueue`.
+            let already_ready = !for_draw
+                && waiting.is_none()
+                && matches!(&view, View::Placed(false, r, _) if r[0] != 1)
+                && live_tex(&view)
+                && view_upload_ready(&view);
+            // Views of other textures in the memory this one describes
+            // are stale: their host slots read nothing from here on, and
+            // let go of the host copies they held.
+            // (When this slot's lock is let go: a lock at a time.)
+            let stale = self.note_buffer(index, Some(&view), for_draw || already_ready);
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let live_tex = |v: &View| {
-                is_texture_view(v)
-                    && !matches!(v, View::Placed(false, _, d) if (u64::from(d[10]) | u64::from(d[11]) << 32) == 0)
-            };
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = !for_draw && !already_ready && (view.is_buffer() || waiting.is_some());
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -5242,7 +5301,14 @@ impl HostHeap {
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
-                None
+                // Show opaque 1x1 mid-gray (`neutral_for`, alpha=1.0, safely
+                // guarded against integer/MSAA SRVs) instead of solid-black
+                // null views while a new-zone texture waits in the queue.
+                if !self.sampler && live_tex(&view) {
+                    neutral_for(&view, self.at(index)).map(Some)
+                } else {
+                    None
+                }
             } else {
                 let twin = self.twin(index);
                 let twin_private = twin.is_some_and(|t| t.ptr != self.cpu(self.raw + index).ptr);
@@ -6740,10 +6806,10 @@ fn kin(old: &View, new: &View) -> Kin {
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
-        return if on { 1 } else { 0 };
+        return if on { 2 } else { 0 };
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+    *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
 /// Slots that showed a texture and were written with a view of another,

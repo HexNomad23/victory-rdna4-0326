@@ -313,32 +313,129 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let work_n = work.len();
     let total_jobs = work_n + bulk_jobs.len();
+    #[cfg(target_arch = "x86_64")]
+    let has_avx512 = {
+        static HAS: OnceLock<bool> = OnceLock::new();
+        *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f"))
+    };
     let fused = |i: usize| {
         if i < work_n {
             let (from, ranges, to) = work[i];
-            let mut to = to as *mut [u32; 2];
+            // Batch 8 `[offset, word]` pairs (64 bytes = 1 full Write-Combining
+            // cacheline) on the L1 stack before flushing to WC `UPLOAD` memory,
+            // eliminating tens of thousands of scalar 8-byte WC writes per frame.
+            let mut to = to as *mut u8;
+            let mut line = [[0u32; 2]; 8];
+            let mut fill = 0usize;
             for &(a, b) in ranges.iter().filter(|r| short(r)) {
                 for offset in (a..b).step_by(4) {
-                    // SAFETY: inside the copy's mapping (its CPU side, which
-                    // the thread that asked, and waits, alone writes in these
-                    // ranges) and inside the memory, which has room for every
-                    // pair, a piece of work's behind the last one's.
-                    unsafe {
-                        let word = ((from + offset) as *const u32).read_unaligned();
-                        to.write([offset as u32, word]);
-                        to = to.add(1);
+                    // SAFETY: inside `Card::staging` CPU side and `send::Memory` upload slice.
+                    let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+                    line[fill] = [offset as u32, word];
+                    fill += 1;
+                    if fill == 8 {
+                        // SAFETY: `to` has at least 64 writable bytes in `send::Memory`.
+                        unsafe {
+                            #[cfg(target_arch = "x86_64")]
+                            if has_avx512 {
+                                write_line_avx512(to, line.as_ptr().cast());
+                            } else {
+                                std::ptr::copy_nonoverlapping(line.as_ptr().cast::<u8>(), to, 64);
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            std::ptr::copy_nonoverlapping(line.as_ptr().cast::<u8>(), to, 64);
+                            to = to.add(64);
+                        }
+                        fill = 0;
                     }
                 }
+            }
+            if fill > 0 {
+                // SAFETY: `to` has `fill * 8` writable bytes remaining.
+                unsafe { std::ptr::copy_nonoverlapping(line.as_ptr().cast::<u8>(), to, fill * 8) };
             }
         } else {
             let (src, dst, n) = bulk_jobs[i - work_n];
             // SAFETY: non-overlapping slices within `Card::staging` and `send::Memory`.
-            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n) };
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                if has_avx512 && n >= 256 {
+                    stream_copy_avx512(dst as *mut u8, src as *const u8, n);
+                } else {
+                    std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n);
+            }
         }
     };
-    crate::land::each_under(total_jobs, &fused);
+    if total_jobs <= 2 && at < (128 << 10) {
+        (0..total_jobs).for_each(fused);
+    } else {
+        crate::land::each_under(total_jobs, &fused);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
+}
+
+/// Writes one 64-byte cacheline into Write-Combined `UPLOAD` memory (non-temporal
+/// `vmovntdq` when 64-byte aligned, avoiding L1/L2/V-Cache write-allocate traffic).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn write_line_avx512(dst: *mut u8, src: *const u8) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees 64 readable bytes at `src` and 64 writable bytes at `dst`.
+    unsafe {
+        let v = _mm512_loadu_si512(src.cast());
+        if (dst as usize).is_multiple_of(64) {
+            _mm512_stream_si512(dst.cast(), v);
+        } else {
+            _mm512_storeu_si512(dst.cast(), v);
+        }
+    }
+}
+
+/// Non-temporal 64-byte streaming copy into Write-Combined `UPLOAD` memory
+/// (`n >= 256`): keeps Zen 5's 96 MB 3D V-Cache clean and saturates WC buffers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn stream_copy_avx512(mut dst: *mut u8, mut src: *const u8, mut n: usize) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees non-overlapping valid `src` and `dst` of `n` bytes.
+    unsafe {
+        let mis = (dst as usize) & 63;
+        if mis != 0 {
+            let head = (64 - mis).min(n);
+            std::ptr::copy_nonoverlapping(src, dst, head);
+            src = src.add(head);
+            dst = dst.add(head);
+            n -= head;
+        }
+        while n >= 256 {
+            let v0 = _mm512_loadu_si512(src.cast());
+            let v1 = _mm512_loadu_si512(src.add(64).cast());
+            let v2 = _mm512_loadu_si512(src.add(128).cast());
+            let v3 = _mm512_loadu_si512(src.add(192).cast());
+            _mm512_stream_si512(dst.cast(), v0);
+            _mm512_stream_si512(dst.add(64).cast(), v1);
+            _mm512_stream_si512(dst.add(128).cast(), v2);
+            _mm512_stream_si512(dst.add(192).cast(), v3);
+            src = src.add(256);
+            dst = dst.add(256);
+            n -= 256;
+        }
+        while n >= 64 {
+            let v = _mm512_loadu_si512(src.cast());
+            _mm512_stream_si512(dst.cast(), v);
+            src = src.add(64);
+            dst = dst.add(64);
+            n -= 64;
+        }
+        if n > 0 {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+        }
+        _mm_sfence();
+    }
 }
 
 impl Own {

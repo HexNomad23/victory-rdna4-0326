@@ -358,14 +358,20 @@ pub(crate) fn is_usable_sample(bytes: &[u8]) -> bool {
 /// `parts` where the host lays out each of its levels (offset, row pitch,
 /// rows). Detiled and kept on the store's thread, unless that content is
 /// known.
-pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tiled: &[u8], parts: Vec<(u64, u32, u32)>) {
+pub(crate) fn keep(
+    shape: Shape,
+    layout: &victory_formats::texture::Layout,
+    tiled: &[u8],
+    parts: Vec<(u64, u32, u32)>,
+    blob: u128,
+) {
     let Some(store) = store() else {
         return;
     };
     if STATS[5].load(Relaxed) >= disk_limit() || !is_usable_sample(tiled) {
         return;
     }
-    let blob = crate::texture::digest(tiled).0;
+    let blob = if blob != 0 { blob } else { crate::texture::digest(tiled).0 };
     if blob == 0 || !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(blob) {
         return;
     }

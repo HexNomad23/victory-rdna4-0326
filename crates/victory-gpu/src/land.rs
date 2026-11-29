@@ -252,12 +252,12 @@ impl Pool {
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
-                // Short-burst synchronous helpers awaited by `victory-submit` (+2),
-                // `victory-relay` (+1), and `victory-heap-sync` (+1): run at
-                // ABOVE_NORMAL (+1) to eliminate priority inversions while
-                // remaining idle whenever their parent lane is not waiting.
+                // Elevate ONLY short-burst synchronous helpers awaited directly
+                // by `victory-submit` (+2) and `victory-heap-sync` (+1); leave
+                // asynchronous `victory-land` and `victory-views` at NORMAL (0)
+                // so they never starve GTA 6's render/simulation threads on 8 cores.
                 #[cfg(windows)]
-                if matches!(name, "victory-under" | "victory-land" | "victory-records" | "victory-views") {
+                if matches!(name, "victory-under" | "victory-records") {
                     // SAFETY: adjusts only this worker thread's priority.
                     unsafe {
                         windows_sys::Win32::System::Threading::SetThreadPriority(
@@ -323,6 +323,25 @@ impl Pool {
         }
         let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        self.each_with_turn(count, f);
+    }
+
+    /// Like [`Pool::each`], but never blocks if another caller currently owns
+    /// the pool — falls back inline on the calling thread instead.
+    fn try_each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        if count < 2 || self.threads < 2 {
+            (0..count).for_each(f);
+            return;
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            (0..count).for_each(f);
+            return;
+        };
+        let _spread = crate::timeline::span("landing: spread over threads");
+        self.each_with_turn(count, f);
+    }
+
+    fn each_with_turn(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
@@ -371,15 +390,23 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
 }
 
-/// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`VICTORY_UNDER_THREADS`, 6 with this one).
-pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
+fn under_pool() -> &'static Pool {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
         Pool::new("victory-under", threads.clamp(1, 16))
     })
-    .each(count, f);
+}
+
+/// [`Pool::each`] on threads kept for the title's bytes under flights' writes
+/// (`VICTORY_UNDER_THREADS`, 6 with this one).
+pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    under_pool().each(count, f);
+}
+
+/// Non-blocking [`Pool::try_each`] on `victory-under` for nested parallel callers.
+pub(crate) fn try_each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    under_pool().try_each(count, f);
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads

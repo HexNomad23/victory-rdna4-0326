@@ -631,21 +631,40 @@ fn sweep() {
     crate::residency::refresh();
     let pressured = crate::residency::pressured();
     let critical = crate::residency::critical_commit();
-    let limited = crate::residency::limited_host_ram();
-    if pressured || limited {
+    let trim_commit = crate::residency::trim_commit();
+    if pressured || trim_commit {
         trim_spare_chunks();
-        trim_spare_batch(if critical { 256 } else if pressured { 384 } else { 512 });
-        crate::list::thin::trim_backs(if critical { 256 } else { 320 });
-        trim_card_work_lists(if critical { 24 } else { 32 });
-        send::trim(if critical { 128 << 20 } else if pressured { 160 << 20 } else { 192 << 20 });
-        upq::trim(if critical { 96 << 20 } else if pressured { 128 << 20 } else { 192 << 20 });
-        crate::shadow::trim_snapshot_pool(if critical { 32 << 20 } else if pressured { 64 << 20 } else { 96 << 20 });
+        trim_spare_uploads();
+        trim_spare_batch(if critical { 128 } else if pressured { 256 } else { 384 });
+        crate::list::thin::trim_backs(if critical { 192 } else if pressured { 256 } else { 320 });
+        trim_card_work_lists(if critical { 16 } else if pressured { 24 } else { 32 });
+        send::trim(if critical { 96 << 20 } else if pressured { 128 << 20 } else { 160 << 20 });
+        upq::trim(if critical { 64 << 20 } else if pressured { 96 << 20 } else { 128 << 20 });
+        crate::shadow::trim_snapshot_pool(if critical { 32 << 20 } else if pressured { 48 << 20 } else { 64 << 20 });
         let idle_cap = crate::list::idle_most();
-        crate::list::trim_idle(if critical { idle_cap.min(256) } else { idle_cap });
+        crate::list::trim_idle(if critical {
+            idle_cap.min(64)
+        } else if pressured {
+            idle_cap.min(128)
+        } else {
+            idle_cap
+        });
         let pre_cap = prelude_pool_most();
-        trim_preludes(if critical { pre_cap.min(160) } else { pre_cap });
-        let cs_cap = card_steps::pool_most().unwrap_or(16);
-        card_steps::trim_pool(if critical { cs_cap.min(16) } else { cs_cap });
+        trim_preludes(if critical {
+            pre_cap.min(24)
+        } else if pressured {
+            pre_cap.min(48)
+        } else {
+            pre_cap
+        });
+        let cs_cap = card_steps::pool_most().unwrap_or(12);
+        card_steps::trim_pool(if critical {
+            cs_cap.min(6)
+        } else if pressured {
+            cs_cap.min(12)
+        } else {
+            cs_cap
+        });
     }
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -1676,13 +1695,24 @@ fn give_pooled_uploads(items: Vec<PooledUpload>) {
 }
 
 fn trim_spare_uploads() {
-    if !crate::residency::upload_refused() {
+    let keep = if crate::residency::upload_refused() || crate::residency::critical_commit() {
+        0
+    } else if crate::residency::pressured() {
+        16 << 20
+    } else if crate::residency::trim_commit() {
+        32 << 20
+    } else {
         return;
-    }
+    };
     let freed = {
         let mut spare = SPARE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        let mut out = Vec::new();
+        while spare.bytes > keep {
+            let Some(item) = spare.kept.pop() else { break };
+            spare.bytes = spare.bytes.saturating_sub(item.cap);
+            out.push(item);
+        }
+        out
     };
     if !freed.is_empty() {
         drop_async(freed);
@@ -2851,9 +2881,10 @@ struct CardWork {
     /// = ~128.5 MiB) populated on the Direct queue inside `CARD_COMPARE` whenever a
     /// flown piece differs, so `copy_queue` reads 100% immutable non-torn bytes.
     snap_gpu: ID3D12Resource,
-    /// 256-byte zeroed upload buffer used to reset `differs_gpu[CARD_SNAP_HEAD_BYTE]`
-    /// to 0 at the start of a new flight batch when `snap_reset` is true.
-    snap_zero: ID3D12Resource,
+    /// 256-byte persistently mapped upload buffer:
+    /// bytes `0..8` = `[0u32, 0u32]` (`tail = 0, head = 0` for `snap_reset`),
+    /// bytes `8..12` = live `SNAP_FREE_TAIL` copied to `differs_gpu[CARD_SNAP_TAIL_BYTE]`.
+    snap_zero: (ID3D12Resource, usize),
     /// True after all in-flight plans completed (`work.out == 0`) so the next
     /// `plan.check` resets the GPU snapshot slot cursor back to 0.
     snap_reset: bool,
@@ -2882,14 +2913,19 @@ unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
-/// Results buffer size for `CARD_COMPARE` (1 MiB = 262,144 dwords; last dword
-/// at `CARD_SNAP_HEAD_BYTE` holds the GPU atomic snapshot slot counter).
+/// Results buffer size for `CARD_COMPARE` (1 MiB = 262,144 dwords; last two
+/// dwords hold the GPU circular snapshot ring tail & atomic head cursors).
 const CARD_RESULTS: u64 = 1 << 20;
-const CARD_SNAP_HEAD_BYTE: u64 = CARD_RESULTS - 4;
-/// Number of 64 KiB + 256 B immutable VRAM snapshot slots (~128.5 MiB VRAM).
-const CARD_SNAP_SLOTS: u32 = 2048;
+const CARD_SNAP_TAIL_BYTE: u64 = CARD_RESULTS - 8;
+/// Number of 64 KiB + 256 B immutable VRAM snapshot slots (~257 MiB VRAM;
+/// power of two so `CARD_COMPARE` wraps `raw & (CARD_SNAP_SLOTS - 1)` without
+/// ever overflowing during sustained 30+ FPS driving!).
+const CARD_SNAP_SLOTS: u32 = 4096;
 /// Stride per snapshot slot (256-byte aligned; covers 64 KiB + 16 B skew rounding).
 const CARD_SNAP_STRIDE: u64 = 65_792;
+/// Next monotonic raw snapshot slot not yet consumed by `relay_card_back`
+/// (advanced after CopyQueue DMA finishes, reset to 0 when `work.out == 0`).
+static SNAP_FREE_TAIL: AtomicU32 = AtomicU32::new(0);
 
 /// Batched compare/rehash/snapshot-on-diff compute shader (GDKX ATG prefix-sum
 /// `SpanJob` binary search + 4-way VALU ILP accumulators + 6-step parallel LDS
@@ -2910,8 +2946,9 @@ groupshared uint g_snap_slot;
 
 static const uint4 HASH_MUL  = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
 static const uint4 HASH_SEED = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+static const uint SNAP_TAIL_BYTE = 1048568u;
 static const uint SNAP_HEAD_BYTE = 1048572u;
-static const uint SNAP_SLOTS     = 2048u;
+static const uint SNAP_SLOTS     = 4096u;
 static const uint SNAP_STRIDE    = 65792u;
 
 uint4 mix4(uint4 h, uint4 v) {
@@ -2998,11 +3035,13 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
             if (mode == 3u) {
                 hash_bufs[buf_idx].Store4(piece * 16u, h);
                 if (diff != 0u) {
-                    uint slot;
-                    differs.InterlockedAdd(SNAP_HEAD_BYTE, 1u, slot);
-                    if (slot < SNAP_SLOTS) {
+                    uint tail = differs.Load(SNAP_TAIL_BYTE);
+                    uint raw;
+                    differs.InterlockedAdd(SNAP_HEAD_BYTE, 1u, raw);
+                    if ((raw - tail) < SNAP_SLOTS) {
+                        uint slot = raw & (SNAP_SLOTS - 1u);
                         g_snap_slot = slot;
-                        differs.Store(out_at + local_idx * 4u, (slot << 2u) | 3u);
+                        differs.Store(out_at + local_idx * 4u, (raw << 2u) | 3u);
                     } else {
                         differs.Store(out_at + local_idx * 4u, (folded << 2u) | 1u);
                     }
@@ -5428,7 +5467,7 @@ impl Host {
                 differs: (differs, data as usize, CARD_RESULTS),
                 differs_gpu,
                 snap_gpu,
-                snap_zero,
+                snap_zero: (snap_zero, snap_zero_ptr as usize),
                 snap_reset: true,
                 desc_heap,
                 desc_cpu,
@@ -5677,8 +5716,8 @@ impl Host {
                 work.sync.push(unused_sync);
             }
             let start_taken = work.taken;
-            // Reserve the last dword (`CARD_SNAP_HEAD_BYTE`) for the GPU snapshot cursor.
-            let mut compares = compare::Plan::new(start_taken, (differs_bytes / 4 - 1) as u32);
+            // Reserve the last two dwords (`CARD_SNAP_TAIL_BYTE` & `CARD_SNAP_HEAD_BYTE`).
+            let mut compares = compare::Plan::new(start_taken, (differs_bytes / 4 - 2) as u32);
             for (shadow, ranges) in &declared {
                 let mut sorted = ranges.clone();
                 sorted.sort_unstable();
@@ -5770,61 +5809,45 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    // Reset the GPU atomic snapshot slot cursor on the first
-                    // check pass after all prior in-flight plans completed.
+                    // Update the GPU circular snapshot ring cursors:
+                    // - `reset_snap`: zero both `tail` and `head` (8 bytes) when `work.out == 0`.
+                    // - otherwise: copy live `SNAP_FREE_TAIL` (4 bytes) so the 4,096-slot
+                    //   circular ring never overflows during continuous 30+ FPS driving.
+                    list.ResourceBarrier(&[transition(
+                        &differs_gpu,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
                     if reset_snap {
-                        list.ResourceBarrier(&[transition(
-                            &differs_gpu,
-                            D3D12_RESOURCE_STATE_COMMON,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        )]);
-                        list.CopyBufferRegion(&differs_gpu, CARD_SNAP_HEAD_BYTE, &snap_zero, 0, 4);
-                        list.ResourceBarrier(&[
-                            D3D12_RESOURCE_BARRIER {
-                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                        pResource: std::mem::ManuallyDrop::new(None),
-                                    }),
-                                },
-                            },
-                            transition(
-                                &differs_gpu,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            ),
-                            transition(
-                                &snap_gpu,
-                                D3D12_RESOURCE_STATE_COMMON,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            ),
-                        ]);
+                        SNAP_FREE_TAIL.store(0, Ordering::Release);
+                        list.CopyBufferRegion(&differs_gpu, CARD_SNAP_TAIL_BYTE, &snap_zero.0, 0, 8);
                     } else {
-                        // What the submission's shaders wrote, first, plus move
-                        // device-local `differs_gpu` & `snap_gpu` from COMMON to UAV.
-                        list.ResourceBarrier(&[
-                            D3D12_RESOURCE_BARRIER {
-                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                        pResource: std::mem::ManuallyDrop::new(None),
-                                    }),
-                                },
-                            },
-                            transition(
-                                &differs_gpu,
-                                D3D12_RESOURCE_STATE_COMMON,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            ),
-                            transition(
-                                &snap_gpu,
-                                D3D12_RESOURCE_STATE_COMMON,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            ),
-                        ]);
+                        let tail = SNAP_FREE_TAIL.load(Ordering::Acquire);
+                        // SAFETY: bytes `8..12` of the 256-byte persistently mapped upload buffer.
+                        (snap_zero.1 as *mut u32).add(2).write_volatile(tail);
+                        list.CopyBufferRegion(&differs_gpu, CARD_SNAP_TAIL_BYTE, &snap_zero.0, 8, 4);
                     }
+                    list.ResourceBarrier(&[
+                        D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        },
+                        transition(
+                            &differs_gpu,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ),
+                        transition(
+                            &snap_gpu,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ),
+                    ]);
                     dispatch_card_batch(
                         list,
                         &root,
@@ -5940,6 +5963,7 @@ impl Host {
                 work.desc_taken = 0;
                 work.jobs_taken = 0;
                 work.snap_reset = true;
+                SNAP_FREE_TAIL.store(0, Ordering::Release);
             }
         }
         if !overflow.is_empty() {
@@ -6044,6 +6068,7 @@ impl Host {
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+        let mut max_raw: Option<u32> = None;
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
@@ -6075,8 +6100,11 @@ impl Host {
                         let piece_num = r.span.first + p;
                         if let Some(&d) = differs.get((r.at + p) as usize) {
                             if (d & 3) == 3 {
+                                let raw = d >> 2;
+                                max_raw = Some(max_raw.map_or(raw, |m| m.max(raw)));
+                                let slot = raw & (CARD_SNAP_SLOTS - 1);
                                 let piece_lo = r.shadow.card_hashed(piece_num).0;
-                                snap_map.insert((copy, piece_num), (d >> 2, piece_lo));
+                                snap_map.insert((copy, piece_num), (slot, piece_lo));
                             } else if (d & 3) == 1 {
                                 snap_map.remove(&(copy, piece_num));
                             }
@@ -6152,6 +6180,9 @@ impl Host {
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
         if pieces.is_empty() {
+            if let Some(raw) = max_raw {
+                SNAP_FREE_TAIL.fetch_max(raw.wrapping_add(1), Ordering::Release);
+            }
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
             let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
@@ -6164,7 +6195,11 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
+        if f.buffer.as_ref().is_none_or(|b| b.2 < total)
+            || (crate::residency::pressured()
+                && total <= (16 << 20)
+                && f.buffer.as_ref().is_some_and(|b| b.2 > (32 << 20)))
+        {
             let size = total.next_multiple_of(4 << 20);
             f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
         }
@@ -6291,6 +6326,9 @@ impl Host {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
         };
+        if let Some(raw) = max_raw {
+            SNAP_FREE_TAIL.fetch_max(raw.wrapping_add(1), Ordering::Release);
+        }
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
@@ -8007,10 +8045,20 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        let mut trimmed_gpu: Vec<ID3D12Resource> = Vec::new();
+        let trim_now = crate::residency::pressured() || crate::residency::trim_commit();
         {
             let mut cbv = self.cbv_gpu.lock().unwrap_or_else(|e| e.into_inner());
             cbv.current = 0;
             cbv.used = 0;
+            // Keep up to 2 warm CBV chunks normally to avoid per-frame
+            // CreateCommittedResource churn; shrink to 1 under commit pressure.
+            let keep_cbv = if trim_now { 1 } else { 2 };
+            if cbv.chunks.len() > keep_cbv {
+                for (buf, _, _) in cbv.chunks.drain(keep_cbv..) {
+                    trimmed_gpu.push(buf);
+                }
+            }
             for c in &mut cbv.chunks {
                 c.2 = false;
             }
@@ -8019,6 +8067,18 @@ impl HostList {
             let mut ring = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
             ring.readable = 0;
             ring.next = 0;
+            // Keep 4 warm indirect arg slots normally; shrink to 2 under pressure.
+            let keep_slots = if trim_now { 2 } else { 4 };
+            if keep_slots < ring.slots.len() {
+                for slot in &mut ring.slots[keep_slots..] {
+                    if let Some((buf, _)) = slot.take() {
+                        trimmed_gpu.push(buf);
+                    }
+                }
+            }
+        }
+        if !trimmed_gpu.is_empty() {
+            drop_async(trimmed_gpu);
         }
         self.budget_gpu.store(0, Ordering::Relaxed);
         {
@@ -10547,8 +10607,8 @@ impl Batch {
     /// The fills noted are done.
     fn fill(&mut self) {
         // Below this many the threads cost more than they save.
-        const FEW: usize = 96;
-        const PART: usize = 64;
+        const FEW: usize = 32;
+        const PART: usize = 16;
         if self.fills.is_empty() {
             return;
         }
@@ -10900,6 +10960,11 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// reads). What the runtime's record says is mapped is read in one go each,
 /// and by pieces where that fails; memory it has no record of by pieces.
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
+    // Fast-path: 99%+ of texture reads are fully mapped — copy directly in one
+    // shot without pre-zeroing the entire multi-MB buffer or taking `VIEWS.read()`.
+    if read_into(src, dst) {
+        return dst.len();
+    }
     dst.fill(0);
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;

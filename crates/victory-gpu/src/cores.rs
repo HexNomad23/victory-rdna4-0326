@@ -263,13 +263,14 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // Elevate critical-path pipeline threads: `victory-submit` is the single
-    // serial GPU command-processor lane (+2 HIGHEST), while the synchronous
-    // helpers it/relay/heap-sync wait on run at +1 ABOVE_NORMAL so NORMAL
-    // game/IO threads never cause priority inversions.
+    // Elevate the serial GPU command-processor lane (`victory-submit`, +2) and
+    // low-duty critical-path sync threads (`victory-heap-sync`, `victory-relay`,
+    // `victory-late-wait`, +1). Leave bulk background workers (`victory-aside`,
+    // `victory-ahead`, `victory-views`, `mapping`) at NORMAL (0) so they never
+    // starve GTA 6's simulation/render threads on 8-core single-CCD CPUs.
     let prio = match what {
         "victory-submit" => Some(2), // THREAD_PRIORITY_HIGHEST
-        "victory-heap-sync" | "victory-relay" | "victory-aside" | "victory-late-wait" => Some(1), // THREAD_PRIORITY_ABOVE_NORMAL
+        "victory-heap-sync" | "victory-relay" | "victory-late-wait" => Some(1), // THREAD_PRIORITY_ABOVE_NORMAL
         _ => None,
     };
     if let Some(prio) = prio {

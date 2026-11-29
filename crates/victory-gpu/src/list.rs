@@ -935,6 +935,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             0x1 | 0x2 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800; // VB/CBV | IB | NPSR | PSR | SO | INDIRECT | COPY_DST | COPY_SRC
         let mut need_buf_uav = false;
         let mut need_buf_global = false;
+        let mut buf_before_mask = 0u32;
+        let mut buf_after_mask = 0u32;
+        let mut buf_full_sync = false;
         for b in barriers {
             if b.first.is_null() || crate::resource::buffer_bytes(b.first).is_none() {
                 continue;
@@ -944,6 +947,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }
             if b.kind == 1 {
                 need_buf_global = true;
+                buf_full_sync = true;
                 continue;
             }
             if b.kind == 0 {
@@ -958,6 +962,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 }
                 if (before & BUFFER_NON_UAV_STATES) != 0 || (after & BUFFER_NON_UAV_STATES) != 0 || before == 0 {
                     need_buf_global = true;
+                    if before == 0 || after == 0 {
+                        buf_full_sync = true;
+                    } else {
+                        buf_before_mask |= before;
+                        buf_after_mask |= after;
+                    }
                 } else {
                     need_buf_uav = true;
                 }
@@ -968,13 +978,99 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let mut emitted_buf_global = false;
         if need_buf_global {
             use windows::Win32::Graphics::Direct3D12::{
-                D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER,
+                D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+                D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                D3D12_BARRIER_ACCESS_INDEX_BUFFER, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_STREAM_OUTPUT,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_VERTEX_BUFFER,
+                D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_INDEX_INPUT,
+                D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_GLOBAL_BARRIER,
             };
-            let gb = D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC(0x1),   // D3D12_BARRIER_SYNC_ALL
-                SyncAfter: D3D12_BARRIER_SYNC(0x1),    // D3D12_BARRIER_SYNC_ALL
-                AccessBefore: D3D12_BARRIER_ACCESS(0), // D3D12_BARRIER_ACCESS_COMMON
-                AccessAfter: D3D12_BARRIER_ACCESS(0),  // D3D12_BARRIER_ACCESS_COMMON
+            // Map legacy D3D12_RESOURCE_STATES bits to narrow Enhanced Barrier
+            // Sync + Access scopes so RDNA 4 only flushes the exact caches &
+            // shader stages needed instead of a full ALL/COMMON pipeline drain.
+            let map_scope = |states: u32, is_after: bool| -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+                let mut sync = 0i32;
+                let mut acc = 0i32;
+                if states & 0x1 != 0 {
+                    // VERTEX_AND_CONSTANT_BUFFER
+                    sync |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0;
+                    acc |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
+                }
+                if states & 0x2 != 0 {
+                    // INDEX_BUFFER
+                    sync |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
+                    acc |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+                }
+                if states & 0x8 != 0 {
+                    // UNORDERED_ACCESS
+                    sync |= D3D12_BARRIER_SYNC_ALL_SHADING.0;
+                    acc |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+                }
+                if states & 0x40 != 0 {
+                    // NON_PIXEL_SHADER_RESOURCE
+                    sync |= D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0;
+                    acc |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
+                }
+                if states & 0x80 != 0 {
+                    // PIXEL_SHADER_RESOURCE
+                    sync |= D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
+                    acc |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
+                }
+                if states & 0x100 != 0 {
+                    // STREAM_OUT
+                    sync |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0;
+                    acc |= D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0;
+                }
+                if states & 0x200 != 0 {
+                    // INDIRECT_ARGUMENT
+                    sync |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0;
+                    acc |= D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0;
+                }
+                if states & 0x400 != 0 {
+                    // COPY_DEST
+                    sync |= D3D12_BARRIER_SYNC_COPY.0;
+                    acc |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
+                }
+                if states & 0x800 != 0 {
+                    // COPY_SOURCE
+                    sync |= D3D12_BARRIER_SYNC_COPY.0;
+                    acc |= D3D12_BARRIER_ACCESS_COPY_SOURCE.0;
+                }
+                if states & 0x40_0000 != 0 {
+                    // RAYTRACING_ACCELERATION_STRUCTURE
+                    sync |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                        | D3D12_BARRIER_SYNC_ALL_SHADING.0;
+                    acc |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+                }
+                if sync == 0 || (is_after && acc == 0) {
+                    (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+                } else {
+                    (D3D12_BARRIER_SYNC(sync), D3D12_BARRIER_ACCESS(acc))
+                }
+            };
+            let gb = if buf_full_sync {
+                D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                }
+            } else {
+                let (sb, ab) = map_scope(buf_before_mask, false);
+                let (sa, aa) = map_scope(buf_after_mask, true);
+                D3D12_GLOBAL_BARRIER {
+                    SyncBefore: sb,
+                    SyncAfter: sa,
+                    AccessBefore: ab,
+                    AccessAfter: aa,
+                }
             };
             // SAFETY: an open command list.
             emitted_buf_global = unsafe { list.list.global_barrier(gb) };

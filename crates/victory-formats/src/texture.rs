@@ -807,7 +807,34 @@ fn copy_runs<const N: usize, const DETILE: bool>(
         for &(tiled, linear, len) in runs {
             copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
         }
-    } else if DETILE {
+        return;
+    }
+    if DETILE {
+        #[cfg(target_arch = "x86_64")]
+        if !runs.is_empty() && matches!(N, 8 | 16 | 32 | 64 | 128 | 256) {
+            static HAS_AVX512: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *HAS_AVX512.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f")) {
+                let total_out = runs.len().saturating_mul(N);
+                let max_off = runs.iter().map(|r| r.0).max().unwrap_or(0);
+                if linear_row.checked_add(total_out).is_some_and(|e| e <= dst.len())
+                    && tiled_row
+                        .checked_add(max_off)
+                        .and_then(|v| v.checked_add(N))
+                        .is_some_and(|e| e <= src.len())
+                {
+                    // SAFETY: AVX-512F verified above; every source `(tiled_row + r.0)..+N`
+                    // and destination `linear_row..+(runs.len() * N)` validated in bounds once.
+                    unsafe {
+                        detile_runs_avx512::<N>(
+                            src.as_ptr().add(tiled_row),
+                            dst.as_mut_ptr().add(linear_row),
+                            runs,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
         let tiled = src.as_chunks::<N>().0;
         let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
         for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
@@ -818,6 +845,118 @@ fn copy_runs<const N: usize, const DETILE: bool>(
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
             tiled[(tiled_row + offset) / N] = *input;
+        }
+    }
+}
+
+/// Zen 5 AVX-512 64-byte Write-Combining cacheline detiler: eliminates inner-loop
+/// bounds checks and `/ N` division while packing 8/16/32/64/128/256-byte chunks
+/// into full 64-byte `zmm` stores into D3D12 upload memory.
+///
+/// # Safety
+/// Caller verified `avx512f` and validated that every `r.0 + N` is within `src`
+/// and `runs.len() * N` is within `dst`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn detile_runs_avx512<const N: usize>(
+    src: *const u8,
+    mut dst: *mut u8,
+    runs: &[(usize, usize, usize)],
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        match N {
+            64 => {
+                for &(off, ..) in runs {
+                    let v = _mm512_loadu_si512(src.add(off).cast());
+                    _mm512_storeu_si512(dst.cast(), v);
+                    dst = dst.add(64);
+                }
+            }
+            128 => {
+                for &(off, ..) in runs {
+                    let p = src.add(off);
+                    let v0 = _mm512_loadu_si512(p.cast());
+                    let v1 = _mm512_loadu_si512(p.add(64).cast());
+                    _mm512_storeu_si512(dst.cast(), v0);
+                    _mm512_storeu_si512(dst.add(64).cast(), v1);
+                    dst = dst.add(128);
+                }
+            }
+            256 => {
+                for &(off, ..) in runs {
+                    let p = src.add(off);
+                    let v0 = _mm512_loadu_si512(p.cast());
+                    let v1 = _mm512_loadu_si512(p.add(64).cast());
+                    let v2 = _mm512_loadu_si512(p.add(128).cast());
+                    let v3 = _mm512_loadu_si512(p.add(192).cast());
+                    _mm512_storeu_si512(dst.cast(), v0);
+                    _mm512_storeu_si512(dst.add(64).cast(), v1);
+                    _mm512_storeu_si512(dst.add(128).cast(), v2);
+                    _mm512_storeu_si512(dst.add(192).cast(), v3);
+                    dst = dst.add(256);
+                }
+            }
+            32 => {
+                let mut i = 0;
+                while i + 2 <= runs.len() {
+                    let a = _mm256_loadu_si256(src.add(runs[i].0).cast());
+                    let b = _mm256_loadu_si256(src.add(runs[i + 1].0).cast());
+                    let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+                    _mm512_storeu_si512(dst.cast(), z);
+                    dst = dst.add(64);
+                    i += 2;
+                }
+                if i < runs.len() {
+                    let a = _mm256_loadu_si256(src.add(runs[i].0).cast());
+                    _mm256_storeu_si256(dst.cast(), a);
+                }
+            }
+            16 => {
+                let mut i = 0;
+                while i + 4 <= runs.len() {
+                    let v0 = _mm_loadu_si128(src.add(runs[i].0).cast());
+                    let v1 = _mm_loadu_si128(src.add(runs[i + 1].0).cast());
+                    let v2 = _mm_loadu_si128(src.add(runs[i + 2].0).cast());
+                    let v3 = _mm_loadu_si128(src.add(runs[i + 3].0).cast());
+                    let lo = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v0), v1);
+                    let hi = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v2), v3);
+                    let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+                    _mm512_storeu_si512(dst.cast(), z);
+                    dst = dst.add(64);
+                    i += 4;
+                }
+                while i < runs.len() {
+                    let v = _mm_loadu_si128(src.add(runs[i].0).cast());
+                    _mm_storeu_si128(dst.cast(), v);
+                    dst = dst.add(16);
+                    i += 1;
+                }
+            }
+            8 => {
+                let mut i = 0;
+                while i + 8 <= runs.len() {
+                    let q0 = (src.add(runs[i].0) as *const i64).read_unaligned();
+                    let q1 = (src.add(runs[i + 1].0) as *const i64).read_unaligned();
+                    let q2 = (src.add(runs[i + 2].0) as *const i64).read_unaligned();
+                    let q3 = (src.add(runs[i + 3].0) as *const i64).read_unaligned();
+                    let q4 = (src.add(runs[i + 4].0) as *const i64).read_unaligned();
+                    let q5 = (src.add(runs[i + 5].0) as *const i64).read_unaligned();
+                    let q6 = (src.add(runs[i + 6].0) as *const i64).read_unaligned();
+                    let q7 = (src.add(runs[i + 7].0) as *const i64).read_unaligned();
+                    let z = _mm512_set_epi64(q7, q6, q5, q4, q3, q2, q1, q0);
+                    _mm512_storeu_si512(dst.cast(), z);
+                    dst = dst.add(64);
+                    i += 8;
+                }
+                while i < runs.len() {
+                    let q = (src.add(runs[i].0) as *const u64).read_unaligned();
+                    (dst as *mut u64).write_unaligned(q);
+                    dst = dst.add(8);
+                    i += 1;
+                }
+            }
+            _ => unreachable!(),
         }
     }
 }

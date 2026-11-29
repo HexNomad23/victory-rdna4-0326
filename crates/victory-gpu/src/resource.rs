@@ -2320,32 +2320,42 @@ pub(crate) fn let_go_idle() {
         }
     }
     // Commit-aware eviction on 32 GiB hosts: WDDM backs dedicated VRAM textures
-    // against Windows commit, so hoarding 6.8+ GiB of driven-past textures on a
-    // 16 GB card can exhaust OS commit (< 1 GiB) long before VRAM hits 75%.
-    // Gate on whole-empty reclaimable pool blocks so fragmented holes never
-    // blindfold eviction while keeping safe neighborhood TTLs (>= 8 s).
-    let pool_free = crate::pool::texture_empty_bytes();
+    // against Windows commit. Previously gating on `pool::texture_empty_bytes()
+    // < 512 MiB` created an infinite shredder loop because `pool::room()` caps
+    // empty blocks to `SPARE = 2` (<= 48 MiB) under commit pressure — running
+    // 886 eviction sweeps and trapping 2.45 GiB in Swiss-cheese fragmentation.
+    // Gate on total reclaimable `texture_room()` AND suppress random eviction
+    // when fragmentation is already >= 512 MiB (unless local VRAM >= 88%).
+    let pool_room = crate::pool::texture_room();
+    let pool_frag = crate::pool::texture_fragmented_bytes();
+    let vram_high = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, used, ..]| {
+            budget > 0 && (u128::from(used.saturating_sub(pool_room)) * 100) / u128::from(budget) >= 88
+        });
     let filled_now = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     let mut commit_tight = false;
-    if let Some(commit) = crate::residency::available_commit() {
-        if commit < 1536 * MIB && pool_free < 512 * MIB {
-            idle_ms = idle_ms.min(8_000);
-            most = most.max(256 * MIB);
-            commit_tight = true;
-        } else if commit < 3 * GIB && pool_free < 512 * MIB {
-            idle_ms = idle_ms.min(15_000);
-            most = most.max(256 * MIB);
-            commit_tight = true;
-        } else if commit < 6 * GIB && pool_free < 768 * MIB {
-            idle_ms = idle_ms.min(25_000);
-            most = most.max(256 * MIB);
-        } else if commit < 8 * GIB || (crate::residency::limited_host_ram() && filled_now > 5 * GIB) {
-            idle_ms = idle_ms.min(35_000);
-            most = most.max(256 * MIB);
+    if pool_frag < 512 * MIB || vram_high {
+        if let Some(commit) = crate::residency::available_commit() {
+            if commit < 1536 * MIB && pool_room < 512 * MIB {
+                idle_ms = idle_ms.min(12_000);
+                most = most.max(256 * MIB);
+                commit_tight = true;
+            } else if commit < 3 * GIB && pool_room < 512 * MIB {
+                idle_ms = idle_ms.min(20_000);
+                most = most.max(192 * MIB);
+                commit_tight = true;
+            } else if commit < 5 * GIB && pool_room < 768 * MIB {
+                idle_ms = idle_ms.min(35_000);
+                most = most.max(192 * MIB);
+            } else if crate::residency::limited_host_ram() && filled_now > 6 * GIB {
+                idle_ms = idle_ms.min(45_000);
+                most = most.max(192 * MIB);
+            }
+        } else if crate::residency::limited_host_ram() && filled_now > 6 * GIB {
+            idle_ms = idle_ms.min(45_000);
+            most = most.max(192 * MIB);
         }
-    } else if crate::residency::limited_host_ram() && filled_now > 5 * GIB {
-        idle_ms = idle_ms.min(35_000);
-        most = most.max(256 * MIB);
     }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
@@ -2784,7 +2794,10 @@ pub(crate) fn ready_for_view(this: This, first: u32) -> bool {
     } else {
         0
     };
-    let max_mip = first.max(over_cap(&r.desc));
+    let need_read = texture_layout(&r.desc)
+        .filter(|t| t.planes.len() == 1)
+        .map_or(first, |t| read_from(&t.planes[0].layout, first))
+        .max(over_cap(&r.desc));
     let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(host, _)| {
         host.upload_ready()
@@ -2793,7 +2806,7 @@ pub(crate) fn ready_for_view(this: This, first: u32) -> bool {
                 || (host.flags & 0x7) != 0
                 || {
                     let from = host.uploaded_from.load(std::sync::atomic::Ordering::Acquire);
-                    from != u32::MAX && (first == 0 || from <= max_mip)
+                    from != u32::MAX && from <= need_read.max(host.base)
                 })
     })
 }

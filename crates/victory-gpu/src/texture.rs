@@ -78,6 +78,10 @@ pub(crate) struct Staging {
     /// True when `Staging::fill()` got 0 bytes during an active remap (so
     /// `ahead::finish()` does not flip a solid-black buffer onto live slots).
     pub(crate) short_zero: std::sync::atomic::AtomicBool,
+    /// Baseline 3×16 KiB fingerprint captured from the exact `tiled` slice
+    /// detiled in `refresh_timed()` (0 before first full refresh), avoiding a
+    /// racy post-GPU-copy re-read in `ahead_recheck`.
+    pub(crate) last_print: std::sync::atomic::AtomicU64,
     /// True when cut from a recycled staging pool slice (`again = true`):
     /// cleared once `detile()` writes every subresource, or zeroed lazily on
     /// the refresh worker thread if `refresh_timed()` did not detile.
@@ -753,13 +757,74 @@ fn once() -> bool {
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
     #[cfg(target_arch = "x86_64")]
     {
-        static HAS_AES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *HAS_AES.get_or_init(|| std::arch::is_x86_feature_detected!("aes")) {
-            // SAFETY: CPU support for AES-NI was verified above.
-            return unsafe { digest_aes(bytes) };
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        match *MODE.get_or_init(|| {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("vaes")
+            {
+                2
+            } else if std::arch::is_x86_feature_detected!("aes") {
+                1
+            } else {
+                0
+            }
+        }) {
+            // SAFETY: AVX-512F + VAES support was verified above; bit-identical to `digest_aes`.
+            2 => return unsafe { digest_vaes512(bytes) },
+            // SAFETY: AES-NI support was verified above.
+            1 => return unsafe { digest_aes(bytes) },
+            _ => {}
         }
     }
     digest_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,vaes")]
+unsafe fn digest_vaes512(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+    let len = bytes.len() as u64;
+    let mut state = _mm512_set_epi64(
+        0x9e37_79b9_7f4a_7c15_u64 as i64,
+        (0xc2b2_ae3d_27d4_eb4f_u64 ^ len.rotate_left(29)) as i64,
+        0x1d8e_4e27_c47d_124f_u64 as i64,
+        0xeb44_acca_b455_d165_u64 as i64,
+        0x8ebc_6af0_9c88_c6e3_u64 as i64,
+        0x5899_65cc_7537_4cc3_u64 as i64,
+        0xa076_1d64_78bd_642f_u64 as i64,
+        (0xe703_7ed1_a0b4_28db_u64 ^ len) as i64,
+    );
+    let mut ptr = bytes.as_ptr();
+    let mut rem = bytes.len();
+    while rem >= 64 {
+        // SAFETY: `rem >= 64` guarantees 64 readable bytes at `ptr`.
+        unsafe {
+            let v = _mm512_loadu_si512(ptr.cast());
+            state = _mm512_aesenc_epi128(state, v);
+            ptr = ptr.add(64);
+        }
+        rem -= 64;
+    }
+    if rem > 0 {
+        let mut last = [0u8; 64];
+        // SAFETY: `rem < 64` and `ptr` has `rem` readable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, last.as_mut_ptr(), rem);
+            let v = _mm512_loadu_si512(last.as_ptr().cast());
+            state = _mm512_aesenc_epi128(state, v);
+        }
+    }
+    let l0 = _mm512_castsi512_si128(state);
+    let l1 = _mm512_extracti32x4_epi32::<1>(state);
+    let l2 = _mm512_extracti32x4_epi32::<2>(state);
+    let l3 = _mm512_extracti32x4_epi32::<3>(state);
+    let k_mix = _mm_set_epi64x((0x517c_c1b7_2722_0a95_u64 ^ len) as i64, (0x94d0_49bb_1331_11eb_u64 ^ len.rotate_left(17)) as i64);
+    let a = _mm_aesenc_si128(l0, l1);
+    let b = _mm_aesenc_si128(l2, l3);
+    let c = _mm_aesenc_si128(a, b);
+    let out = _mm_aesenc_si128(_mm_aesenc_si128(c, k_mix), _mm_xor_si128(l0, l2));
+    // SAFETY: `__m128i` and `u128` are both 16-byte plain bit patterns.
+    Digest(unsafe { std::mem::transmute::<__m128i, u128>(out) })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -960,8 +1025,15 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             let sub = crate::host::submissions().0;
             let prefilled = track.prefilled.load(std::sync::atomic::Ordering::Acquire);
             let covered = if prefilled >= first_mip { 0 } else { first_mip };
-            track.uploaded_from.fetch_min(covered, std::sync::atomic::Ordering::Release);
-            track.uploaded_after.fetch_min(sub, std::sync::atomic::Ordering::Release);
+            let prev_from = track.uploaded_from.fetch_min(covered, std::sync::atomic::Ordering::Release);
+            if covered < prev_from && prev_from != u32::MAX {
+                // Mip promotion into an already-uploaded copy: require THIS
+                // submission to finish before `upload_ready()` exposes the new upper mips.
+                track.ahead.store(ahead::LISTED, std::sync::atomic::Ordering::Release);
+                track.uploaded_after.fetch_max(sub, std::sync::atomic::Ordering::Release);
+            } else {
+                track.uploaded_after.fetch_min(sub, std::sync::atomic::Ordering::Release);
+            }
         });
     }
     list.defer_texture(PreludeUpload {
@@ -1596,9 +1668,10 @@ impl Staging {
                     return size;
                 }
                 last.hash = Some(hash);
+                self.last_print.store(fingerprint_slice(tiled), std::sync::atomic::Ordering::Release);
                 found_blind(last);
                 self.detile(tiled);
-                self.keep_whole(tiled);
+                self.keep_whole(tiled, hash.0);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1614,9 +1687,10 @@ impl Staging {
             return size;
         }
         last.hash = Some(hash);
+        self.last_print.store(fingerprint_slice(tiled), std::sync::atomic::Ordering::Release);
         found_blind(last);
         self.detile(tiled);
-        self.keep_whole(tiled);
+        self.keep_whole(tiled, hash.0);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1638,8 +1712,9 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                self.last_print.store(fingerprint_slice(read), std::sync::atomic::Ordering::Release);
                 self.detile(read);
-                self.keep_whole(read);
+                self.keep_whole(read, hash.0);
             }
             true
         });
@@ -1703,7 +1778,7 @@ impl Staging {
     /// level 0 is given to the store (`crate::texstore`), detiled again
     /// into memory of ours (the staging buffer is the card's to read, slow
     /// for the processor).
-    fn keep_whole(&self, tiled: &[u8]) {
+    fn keep_whole(&self, tiled: &[u8], blob: u128) {
         if !crate::texstore::on()
             || self.first != 0
             || self.level0 != 0
@@ -1722,7 +1797,7 @@ impl Staging {
             .zip(&self.rows)
             .map(|(f, &rows)| (f.Offset, f.Footprint.RowPitch, rows * f.Footprint.Depth))
             .collect();
-        crate::texstore::keep(self.shape, &self.layout, tiled, parts);
+        crate::texstore::keep(self.shape, &self.layout, tiled, parts, blob);
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
@@ -1807,6 +1882,26 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
+/// Exact same 3×16 KiB window fingerprint as [`fingerprint`], computed directly
+/// over an already-read slice while hot in L1/L2 (zero extra memory reads).
+pub(crate) fn fingerprint_slice(data: &[u8]) -> u64 {
+    const WINDOW: usize = 16 << 10;
+    let len = data.len();
+    let mut print = 0u128;
+    let mut take = |from: usize, bytes: usize| {
+        print = print.rotate_left(37) ^ digest(&data[from..from + bytes]).0;
+    };
+    if len <= 3 * WINDOW {
+        take(0, len);
+    } else {
+        take(0, WINDOW);
+        take((len / 2) & !0xfff, WINDOW);
+        take(len - WINDOW, WINDOW);
+    }
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
+}
+
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
     thread_local! {
@@ -2193,6 +2288,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         resource_key: resource as usize,
         is_partial: std::sync::atomic::AtomicBool::new(false),
         short_zero: std::sync::atomic::AtomicBool::new(false),
+        last_print: std::sync::atomic::AtomicU64::new(0),
         needs_zero: std::sync::atomic::AtomicBool::new(again),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),

@@ -59,6 +59,13 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
+/// Proactive pre-pressure trim tier: trim idle allocators and scratch pools
+/// before OS commit drops below 2 GiB (`PRESSURED`), preventing `ahead`
+/// texture throttling and Windows pagefile stalls on 32 GiB hosts.
+pub(crate) fn trim_commit() -> bool {
+    on() && available_commit().is_some_and(|c| c < 3584 * MIB)
+}
+
 fn sample_commit(now: u64) -> u64 {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next

@@ -3581,6 +3581,7 @@ pub fn pages_written_direct(ranges: &[(usize, usize)]) {
     for &(at, len) in ranges {
         if len != 0 {
             crate::descriptor::host::remapped(at, len);
+            crate::texture::memory_remapped(at, len);
         }
     }
 }
@@ -3604,6 +3605,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         && (!light()
             || PROTECTED.any(first, last)
             || PUBLISHED.any(first, last)
+            || VIEWS.any(first, last)
             || crate::inplace::in_placeholder(at, len)
             || crate::inplace::shown_bytes(at, len).is_some());
     if need_guard {

@@ -160,6 +160,77 @@ std::arch::global_asm!(
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
     "ret",
+    ".globl victory_safe_merge_avx512",
+    ".globl victory_safe_merge_avx512_at",
+    ".globl victory_safe_merge_avx512_after",
+    ".globl victory_safe_merge_avx512_failed",
+    // Zen 5 native 512-bit AVX-512F+BW+VL path:
+    // - 256-byte ZMM unchanged-block fast-skip (~4 cycles/256B, zero title reads)
+    // - Single-uop hardware masked store `vmovdqu32 [rcx]{k2}, ymm3` replacing
+    //   microcoded AVX2 `vpmaskmovd` (~10-18 cycles) on partial 32-byte blocks.
+    "victory_safe_merge_avx512:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "test r9, r9",
+    "jz 6f",
+    "1:",
+    "cmp r9, 8",
+    "jb 2f",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vpxorq zmm0, zmm0, zmmword ptr [r8]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vpxorq zmm1, zmm1, zmmword ptr [r8 + 64]",
+    "vporq zmm0, zmm0, zmm1",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vpxorq zmm2, zmm2, zmmword ptr [r8 + 128]",
+    "vporq zmm0, zmm0, zmm2",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vpxorq zmm3, zmm3, zmmword ptr [r8 + 192]",
+    "vporq zmm0, zmm0, zmm3",
+    "vptestmq k1, zmm0, zmm0",
+    "ktestb k1, k1",
+    "jnz 2f",
+    "add rcx, 256",
+    "add rdx, 256",
+    "add r8, 256",
+    "sub r9, 8",
+    "jnz 1b",
+    "jmp 6f",
+    "2:",
+    "vmovdqu8 ymm0, ymmword ptr [rdx]",
+    "vpcmpneqb k1, ymm0, ymmword ptr [r8]",
+    "kmovd eax, k1",
+    "test eax, eax",
+    "jz 5f",
+    "victory_safe_merge_avx512_at:",
+    "vmovdqu8 ymm2, ymmword ptr [rcx]",
+    "vmovdqu8 ymm3, ymm2",
+    "vmovdqu8 ymm3 {{k1}}, ymm0",
+    "vpcmpneqd k2, ymm3, ymm2",
+    "kmovb eax, k2",
+    "test eax, eax",
+    "jz 4f",
+    "vmovdqu32 ymmword ptr [rcx] {{k2}}, ymm3",
+    "victory_safe_merge_avx512_after:",
+    "popcnt eax, eax",
+    "add r11, rax",
+    "4:",
+    "inc r10",
+    "vmovdqu8 ymmword ptr [r8], ymm0",
+    "5:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jnz 1b",
+    "6:",
+    "victory_safe_merge_avx512_failed:",
+    "vzeroupper",
+    "mov rax, qword ptr [rsp + 40]",
+    "mov qword ptr [rax], r10",
+    "mov qword ptr [rax + 8], r11",
+    "mov rax, r9",
+    "ret",
     ".globl victory_safe_changed",
     ".globl victory_safe_changed_at",
     ".globl victory_safe_changed_after",
@@ -222,6 +293,16 @@ unsafe extern "system" {
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
+    fn victory_safe_merge_avx512(
+        title: *mut u8,
+        now: *const u8,
+        held: *mut u8,
+        blocks: usize,
+        counts: *mut [u64; 2],
+    ) -> usize;
+    fn victory_safe_merge_avx512_at();
+    fn victory_safe_merge_avx512_after();
+    fn victory_safe_merge_avx512_failed();
     fn victory_safe_changed(
         title: *const u8,
         seen: *mut u8,
@@ -291,7 +372,22 @@ pub(crate) struct Merged {
 /// else writes (but for `now` the card: it is read once); `title` is as
 /// [`copy`]'s. The stretch lies in one page of 4 KiB of title memory. [`on`]
 /// must have been asked.
+#[inline(always)]
+fn has_avx512_merge() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+    })
+}
+
 pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
+    let merge_blocks = if has_avx512_merge() {
+        victory_safe_merge_avx512
+    } else {
+        victory_safe_merge
+    };
     let mut out = Merged { there: true, ..Merged::default() };
     let mut at = 0;
     while at < len {
@@ -331,7 +427,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             unsafe {
                 std::ptr::copy_nonoverlapping(now.add(at), new.as_mut_ptr().add(into), n);
                 std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr().add(into), n);
-                let stuck = victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
+                let stuck = merge_blocks(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
                 out.there &= stuck == 0;
                 let from = if stuck != 0 && take { new.as_ptr() } else { old.as_ptr() };
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
@@ -340,7 +436,7 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         } else {
             let blocks = left / 32;
             // SAFETY: whole blocks of the stretch.
-            let stuck = unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
+            let stuck = unsafe { merge_blocks(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
             if stuck != 0 {
                 out.there = false;
                 if take {
@@ -472,7 +568,14 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
         return Some(victory_safe_changed_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_merge_failed as *const () as usize);
+    }
+    let (from, to) = (
+        victory_safe_merge_avx512_at as *const () as usize,
+        victory_safe_merge_avx512_after as *const () as usize,
+    );
+    (from..to).contains(&at).then_some(victory_safe_merge_avx512_failed as *const () as usize)
 }
 
 #[cfg(test)]

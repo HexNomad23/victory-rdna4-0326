@@ -1521,9 +1521,10 @@ impl State {
             }
             t => t,
         };
-        // SAFETY: an open list.
+        // SAFETY: an open list; pure IA topology state does not execute GPU work.
         unsafe {
             list.list
+                .raw()
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
     }
@@ -1684,9 +1685,11 @@ impl State {
             *dst = host.rtv(*texture, desc.as_ref());
         }
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
-        // SAFETY: an open list; the views were just made.
+        // SAFETY: an open list; the views were just made. Pure OM target binding
+        // does not execute GPU work — `raw()` lets consecutive target/depth
+        // barriers coalesce into one batch before Clear/Draw.
         unsafe {
-            list.list.OMSetRenderTargets(
+            list.list.raw().OMSetRenderTargets(
                 rtv_count as u32,
                 (rtv_count > 0).then_some(rtvs.as_ptr()),
                 false,
@@ -2005,9 +2008,11 @@ impl State {
                 };
             }
             // SAFETY: an open list; the views name live host buffers.
+            // Pure IA state binding does not execute GPU work — use `raw()` so
+            // pending texture/target barriers coalesce into one batch before Draw.
             unsafe {
                 if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                    l.raw().IASetVertexBuffers(0, Some(&views[..count]));
                 }
             }
             self.vb_bound = true;
@@ -2026,7 +2031,7 @@ impl State {
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            unsafe { l.raw().IASetIndexBuffer(Some(&view)) };
             self.ib_bound = true;
             self.host_ib_epoch = buf_epoch;
         }
@@ -2126,8 +2131,8 @@ impl State {
                 heaps.push(Some(h));
             }
             if !heaps.is_empty() {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                // SAFETY: an open list and shader-visible heaps; pure state binding.
+                unsafe { l.raw().SetDescriptorHeaps(&heaps) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -2143,12 +2148,12 @@ impl State {
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
-            // SAFETY: an open list and a live root signature.
+            // SAFETY: an open list and a live root signature; pure state binding.
             unsafe {
                 if compute {
-                    l.SetComputeRootSignature(&p.root);
+                    l.raw().SetComputeRootSignature(&p.root);
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.raw().SetGraphicsRootSignature(&p.root);
                 }
             }
             self.host_roots[usize::from(compute)] = root;
@@ -2156,8 +2161,8 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            // SAFETY: an open list and a live pipeline; pure state binding.
+            unsafe { l.raw().SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
@@ -2230,11 +2235,12 @@ impl State {
                     self.user.extend_from_slice(values);
                 }
                 // SAFETY: an open list; `values` covers the parameter.
+                // Pure root state binding does not require flushing pending barriers.
                 unsafe {
                     if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        l.raw().SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        l.raw().SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
             }
@@ -2247,9 +2253,9 @@ impl State {
                             // long as the process and the list holds it.
                             unsafe {
                                 if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
+                                    l.raw().SetComputeRootShaderResourceView(param, m.directory);
                                 } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
+                                    l.raw().SetGraphicsRootShaderResourceView(param, m.directory);
                                 }
                             }
                         }
@@ -2263,9 +2269,9 @@ impl State {
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
                                 if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                    l.raw().SetComputeRootShaderResourceView(param, gpu);
                                 } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                    l.raw().SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
                             None => once!("a shader picks buffers from a view heap that is not set"),
@@ -2309,10 +2315,10 @@ impl State {
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
                         match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                            (false, false) => l.raw().SetGraphicsRootConstantBufferView(param, gpu),
+                            (false, true) => l.raw().SetGraphicsRootShaderResourceView(param, gpu),
+                            (true, false) => l.raw().SetComputeRootConstantBufferView(param, gpu),
+                            (true, true) => l.raw().SetComputeRootShaderResourceView(param, gpu),
                         }
                     }
                 }
@@ -2325,9 +2331,9 @@ impl State {
                         // the process and the list holds it.
                         unsafe {
                             if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
+                                l.raw().SetComputeRootUnorderedAccessView(param, m.faults);
                             } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                                l.raw().SetGraphicsRootUnorderedAccessView(param, m.faults);
                             }
                         }
                     }
@@ -2410,12 +2416,12 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
-            // SAFETY: an open list; the address is in a live buffer.
+            // SAFETY: an open list; the address is in a live buffer; pure root state.
             unsafe {
                 if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
+                    list.list.raw().SetComputeRootUnorderedAccessView(param, gpu);
                 } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
+                    list.list.raw().SetGraphicsRootUnorderedAccessView(param, gpu);
                 }
             }
             return true;
@@ -2461,12 +2467,12 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
+        // SAFETY: an open list; the slot is in the bound view heap; pure root state.
         unsafe {
             if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
+                list.list.raw().SetComputeRootDescriptorTable(param, handle);
             } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+                list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
             }
         }
         true
@@ -2542,12 +2548,12 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
+        // SAFETY: an open list; the slot is in the bound view heap; pure root state.
         unsafe {
             if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
+                list.list.raw().SetComputeRootDescriptorTable(param, handle);
             } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+                list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
             }
         }
         true
@@ -2621,16 +2627,19 @@ impl State {
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
         // Avoid running a second full `heap_textures()` pass inside
-        // `heap_buffers()` when `early_textures()` has already COMPLETED
-        // this frame on the SAME heap: flush completed async copy-queue flips
-        // (`<= 1 ms`) without burning another 6-10 ms on `victory-list`.
+        // `heap_buffers()` when `early_textures()` has already claimed or
+        // completed this frame on this heap (fixes THIN concurrent duplicate
+        // passes too!), UNLESS the due queue has a burst backlog (`>= 512`),
+        // in which case run a bounded 2 ms catch-up pass.
         let prev_budget = PASS_BUDGET.get();
         let host_ptr = std::ptr::from_ref(host) as u64;
-        let early_fresh = frame > 60
+        let backlog = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed) >= 512;
+        let early_ran = frame > 60
             && prev_budget.is_none()
-            && EARLY_TEXTURES_DONE_FRAME.load(Ordering::Acquire) == frame
-            && EARLY_TEXTURES_DONE_HEAP.load(Ordering::Relaxed) == host_ptr;
-        if early_fresh {
+            && (EARLY_TEXTURES_FRAME.load(Ordering::Acquire) == frame
+                || (EARLY_TEXTURES_DONE_FRAME.load(Ordering::Acquire) == frame
+                    && EARLY_TEXTURES_DONE_HEAP.load(Ordering::Relaxed) == host_ptr));
+        if early_ran && !backlog {
             host.texture_slots_flip_until(Some(std::time::Instant::now() + std::time::Duration::from_millis(1)));
         } else {
             let bounded = frame > 60 && prev_budget.is_none();
@@ -2640,7 +2649,7 @@ impl State {
                     std::env::var("VICTORY_HEAP_TEXTURES_MS")
                         .ok()
                         .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(8)
+                        .unwrap_or(2)
                 });
                 PASS_BUDGET.set(Some((ms, 256 << 20, false)));
             }
@@ -3200,11 +3209,10 @@ impl State {
         }
         let mut served = true;
         let mut deferred_count = 0u32;
-        // Start the scan timer AFTER bounded upkeep (<= 2 ms flip_deadline) so
-        // every frame gets its full `VICTORY_EARLY_TEXTURES_MS` scan window to
-        // enqueue hundreds of textures onto the async `ahead` copy-queue workers
-        // while keeping total `early_textures` wall time cleanly bounded (~6 ms).
-        let scan_began = std::time::Instant::now();
+        // Bound the ENTIRE pass (upkeep + due scan + uploads) against `pass_deadline`
+        // (with at least 1 ms guaranteed for the scan loop after upkeep) so
+        // `VICTORY_HEAP_TEXTURES_MS` genuinely prevents `heap buffers` spikes.
+        let loop_deadline = pass_deadline.max(std::time::Instant::now() + std::time::Duration::from_millis(1));
         for (n, (index, write)) in due.into_iter().enumerate() {
             // One of a bake draw's own: now, whatever the budget and the
             // card's room, up to bytes of its own.
@@ -3212,7 +3220,11 @@ impl State {
             if n < sourced && !source {
                 once!("a decoration bake draw samples more than VICTORY_BAKE_SOURCES_MB megabytes of textures not on the card yet: the rest take their turn");
             }
-            if !source && (SPENT.load(Ordering::Relaxed) >= bytes_at_most || scan_began.elapsed() > span) {
+            if !source
+                && (SPENT.load(Ordering::Relaxed) >= bytes_at_most
+                    || std::time::Instant::now() >= loop_deadline
+                    || began.elapsed() > span + std::time::Duration::from_millis(2))
+            {
                 served = false;
                 break;
             }
@@ -3457,16 +3469,14 @@ impl State {
                 }
                 continue;
             }
-            // Route new textures (including <= 64 KiB small textures) and
-            // sharper-mip streaming upgrades (`shows_other`) through the async
-            // copy-queue `ahead` workers: ~5 ms upload latency with zero
-            // uninitialized-VRAM flash and zero graphics-thread detiling stall.
-            let ahead_ok = texture.is_some_and(crate::pool::fresh)
-                || crate::resource::host_copy(resource).is_some_and(|c| {
-                    c.uploaded_after.load(Ordering::Relaxed) == u64::MAX
-                        && c.ahead.load(Ordering::Relaxed) == crate::texture::ahead::NONE
-                        && c.state.load(Ordering::Relaxed) == 0
-                });
+            // Route fresh never-uploaded textures through the async copy-queue
+            // `ahead` workers without churning `ahead::take()` on already-uploaded
+            // copies whose `pool::fresh` 1000 ms timer hasn't expired yet.
+            let ahead_ok = crate::resource::host_copy(resource).is_some_and(|c| {
+                c.uploaded_after.load(Ordering::Relaxed) == u64::MAX
+                    && c.ahead.load(Ordering::Relaxed) == crate::texture::ahead::NONE
+                    && c.state.load(Ordering::Relaxed) == 0
+            });
             let ahead = if (late || shows_other) && !tabled && ahead_ok {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
@@ -3583,9 +3593,10 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             // Schedule off-thread fingerprint + recheck for `ahead`-uploaded
-            // bindless textures inside `job.then` (zero `victory-list` cost,
-            // prevents CPU-written UI/video/procedural textures from freezing
-            // forever under `VICTORY_UPLOAD_AHEAD=1`).
+            // bindless textures: keep the slot in `TextureQueue` (do NOT call
+            // `texture_slot_done`!) so `job.then` can arm the real baseline
+            // fingerprint captured from `tiled` during `refresh_timed()` (zero
+            // extra memory read and zero post-copy race!).
             let ahead_recheck = if again.is_none()
                 && heap_recheck()
                 && let Some(crate::texture::ahead::Taken::New(job) | crate::texture::ahead::Taken::Known(job)) = &ahead
@@ -3595,8 +3606,14 @@ impl State {
                     let (at, len) = (at as u64, len as u64);
                     let heap_ptr = std::ptr::from_ref(host) as usize;
                     let due_frame = frame + again_in;
+                    // Park in `TextureQueue` with far due frame while async copy
+                    // is in flight so `self.same(index, write)` stays valid when
+                    // `job.then` runs (even if `job` completes immediately!).
+                    host.texture_slot_recheck(index, write, due_frame.saturating_add(60), (at, len), 1, 0, frame);
+                    let job_ref = std::sync::Arc::clone(job);
                     job.then(move || {
-                        let print = crate::texture::fingerprint(at, len);
+                        let cached = job_ref.last_print();
+                        let print = if cached != 0 { cached } else { crate::texture::fingerprint(at, len) };
                         crate::descriptor::for_each_view_heap(|h| {
                             if std::ptr::from_ref(h) as usize == heap_ptr {
                                 h.texture_slot_recheck(index, write, due_frame, (at, len), print, 0, frame);
@@ -3631,7 +3648,9 @@ impl State {
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None if !ahead_recheck => host.texture_slot_done(index, write, again),
-                None => host.texture_slot_done(index, write, None),
+                // `ahead_recheck` already parked the slot in `TextureQueue` for
+                // `job.then` — NEVER delete it via `texture_slot_done`!
+                None => {}
             }
         }
         if baking && served {
@@ -3741,8 +3760,8 @@ impl State {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
             }
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
-                // SAFETY: an open list; the root signature has the word.
-                unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                // SAFETY: an open list; the root signature has the word; pure root state.
+                unsafe { list.list.raw().SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
         // SAFETY: an open list with everything set.
@@ -5073,8 +5092,8 @@ impl State {
                 SizeInBytes: (rects * 6 * stride as u64) as u32,
                 StrideInBytes: v.stride,
             };
-            // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            // SAFETY: an open list; the view names live scratch memory; pure IA state.
+            unsafe { list.list.raw().IASetVertexBuffers(slot, Some(&[view])) };
             self.vb_bound = false;
         }
         true
@@ -6041,27 +6060,27 @@ const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
 
-/// Fixed-function state, straight onto the host list.
+/// Fixed-function state, straight onto the host list without flushing held barriers.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    // SAFETY: an open list; pure RS state.
+    unsafe { list.list.raw().RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    // SAFETY: an open list; pure RS state.
+    unsafe { list.list.raw().RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    // SAFETY: an open list; pure OM state.
+    unsafe { list.list.raw().OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    // SAFETY: an open list; pure OM state.
+    unsafe { list.list.raw().OMSetStencilRef(reference) };
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {

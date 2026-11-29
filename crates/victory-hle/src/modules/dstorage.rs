@@ -1505,7 +1505,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
                         None => unreachable!(),
                     });
-                    if packed.capacity() > 8 << 20 {
+                    if packed.capacity() > 4 << 20 {
                         packed.clear();
                         packed.shrink_to_fit();
                     }
@@ -1642,7 +1642,7 @@ fn with_source<T>(
             Ok(()) => f(&buf[..size]),
             Err(hr) => Err(on_read_err(hr)),
         };
-        if buf.capacity() > 16 << 20 {
+        if buf.capacity() > 4 << 20 {
             buf.clear();
             buf.shrink_to_fit();
         }
@@ -1795,7 +1795,7 @@ fn into_pages(
             tries += 1;
             written = super::xmem::write_physical(pages, offset, &data[..n]);
         }
-        if data.capacity() > 8 << 20 {
+        if data.capacity() > 4 << 20 {
             data.clear();
             data.shrink_to_fit();
         }
